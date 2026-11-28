@@ -35,7 +35,24 @@ Dan's stated requirements, all met as of this handoff:
 
 ## State
 
-- **Wide Fan icon on `main`, unreleased (Claude, 2026-11-27).** Dan chose
+- **Released 1.13.1 (Claude, 2026-11-28): selection crash fix plus the Wide
+  Fan icon.** Build 32, tag `v1.13.1`, release commit `c2e2883`, cut from the
+  PROLED MacBook. The crash (1.13.0, Dan's MacBook, 13:11:36):
+  `EXC_BAD_ACCESS` in `objc_retain` from
+  `-[NSTextSelectionManager _updateSelectionFromGesture:stillSelecting:]` as a
+  press ended. The unified log showed a Markdown re-render (WebKit load and
+  print) landing about 100 ms before it while drag events were arriving:
+  another program saved the open `.md` mid-selection, `installDocument` swapped
+  `pdfView.document`, the old PDFDocument was freed, and on macOS 27 the
+  selection manager does not keep it alive through the press. Fix (`6846871`):
+  `ReaderWindowController` holds a replacement while `isPressInProgress()` (any
+  recognizer on the PDF view or its subviews in began/changed, or the left
+  button down inside the view of the key window), polls every 50 ms, and
+  installs the newest one when the press ends (10 s cap); covers PDF reloads
+  too. Two tests in `MarkdownDocumentRefreshTests`; full suite 122 passed. Not
+  reproduced with a real mouse drag.
+
+- **Wide Fan icon, released in 1.13.1 (Claude, 2026-11-27).** Dan chose
   round seven's Wide Fan with a 2× outline and the sheets at 0.95 (board in
   `design/icon-variations-2026-11-27/wide-fan-2x-bigger/` on the `design`
   branch). `scripts/make-icon.swift` now draws it: fan angles
