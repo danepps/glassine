@@ -35,6 +35,22 @@ Dan's stated requirements, all met as of this handoff:
 
 ## State
 
+- **Wide Fan icon on `main`, unreleased (Claude, 2026-11-27).** Dan chose
+  round seven's Wide Fan with a 2× outline and the sheets at 0.95 (board in
+  `design/icon-variations-2026-11-27/wide-fan-2x-bigger/` on the `design`
+  branch). `scripts/make-icon.swift` now draws it: fan angles
+  [0.52, 0.27, 0.03, -0.21], step (4, -2) about the fan's middle, shift
+  (-9, 8), `leafScale` 0.95 (rules, fold, shadow and sheen scale with it; rims,
+  rim bloom and corner radius do not), rims 16 light / 18 dark. At 1024 it is
+  pixel-identical to the concept render. The 16 and 32 px redraws divide
+  `leafScale` out of their zoom so the top leaf keeps its fitted pixel size,
+  and fan the back leaves wider ([0.26, 0] and [0.38, 0.19, 0]). The Markdown
+  and PDF document icons' rim doubled to 18 to match (unchanged below 128 px by
+  the whole-pixel floor). Regenerated: `Glassine.icns`, `Glassine.icon`,
+  `Assets.car`, both document `.icns`, and the iOS icon PNGs. Dan wants it
+  shipped with the next release, not a release of its own. Not yet seen in
+  the Dock or Finder on a built app.
+
 - **Released 1.13.0 (Claude, 2026-11-26): touch on the PROLED MacBook Pro
   (Mac17,13, macOS 27.2.1, the first Mac with a touch display), and the
   Spectrum icons.** Build 31, tag `v1.13.0`, release commit `baa4785`; merged
