@@ -88,6 +88,52 @@ extension MacAppTests {
             try #require(typesetter.requests.count == count)
         }
 
+        /// The 1.13.0 crash: a save by another program landed while text was
+        /// being selected, the view's document was swapped mid-drag, and
+        /// AppKit's selection manager touched the freed document when the
+        /// press ended.
+        @Test("A render that lands during a press waits until the press ends")
+        func replacementHeldDuringPress() async throws {
+            try await withDocument { document, url, typesetter in
+                let controller = try #require(document.windowControllers.first as? ReaderWindowController)
+                let split = try #require(controller.window?.contentViewController?.children.first as? NSSplitViewController)
+                let reader = try #require(split.splitViewItems.last?.viewController as? ReaderViewController)
+                let original = try #require(reader.pdfView.document)
+                var pressing = true
+                controller.isPressInProgress = { pressing }
+
+                try save(updatedText, to: url, document: document)
+                try await waitForRequests(2, in: typesetter)
+                let replacement = typesetter.succeed(1)
+                #expect(document.pdf === replacement)
+                #expect(reader.pdfView.document === original, "swapped mid-press")
+                #expect(controller.isHoldingReplacement)
+
+                pressing = false
+                let deadline = Date().addingTimeInterval(5)
+                while reader.pdfView.document !== replacement && Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(reader.pdfView.document === replacement)
+                #expect(!controller.isHoldingReplacement)
+            }
+        }
+
+        @Test("With no press, a render is installed at once")
+        func replacementInstalledWithoutPress() async throws {
+            try await withDocument { document, url, typesetter in
+                let controller = try #require(document.windowControllers.first as? ReaderWindowController)
+                let split = try #require(controller.window?.contentViewController?.children.first as? NSSplitViewController)
+                let reader = try #require(split.splitViewItems.last?.viewController as? ReaderViewController)
+                controller.isPressInProgress = { false }
+                try save(updatedText, to: url, document: document)
+                try await waitForRequests(2, in: typesetter)
+                let replacement = typesetter.succeed(1)
+                #expect(reader.pdfView.document === replacement)
+                #expect(!controller.isHoldingReplacement)
+            }
+        }
+
         @Test("Saving identical bytes retries a failed refresh, then resumes deduplication")
         func retryFailedRefresh() async throws {
             try await withDocument { document, url, typesetter in

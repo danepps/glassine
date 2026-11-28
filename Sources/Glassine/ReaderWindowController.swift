@@ -1202,6 +1202,9 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowWillClose(_ notification: Notification) {
+        heldReplacementTimer?.invalidate()
+        heldReplacementTimer = nil
+        heldReplacement = nil
         findController.stop()
         position.saveOnClose()
         // A document swapped in by a reload may still have PDFKit layout timers
@@ -1226,15 +1229,92 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     var readingAnchor: ReadingAnchor? { ReadingAnchor.capture(from: pdfView) }
 
     @objc private func documentDidReplacePDF(_ note: Notification) {
-        guard let replacement = glassineDocument.pdf else { return }
+        guard glassineDocument.pdf != nil else { return }
         let initial = (note.userInfo?["initial"] as? Bool) ?? false
+        let anchor = note.userInfo?["anchor"] as? ReadingAnchor
+        // A later render while one is held: install the newest, with the
+        // newest anchor (the reader has stayed on the held document's page).
+        if let held = heldReplacement {
+            heldReplacement = (held.initial || initial, anchor ?? held.anchor)
+            return
+        }
+        if pdfView.document != nil, isPressInProgress() {
+            holdReplacement(initial: initial, anchor: anchor)
+            return
+        }
+        applyReplacement(initial: initial, anchor: anchor)
+    }
+
+    private func applyReplacement(initial: Bool, anchor: ReadingAnchor?) {
+        guard let replacement = glassineDocument.pdf else { return }
         if let stats = glassineDocument.markdownStats {
             window?.subtitle = "\(stats.words.formatted(.number)) words"
         }
         installDocument(replacement,
                         target: position.targetForInstall(initial: initial),
-                        anchor: note.userInfo?["anchor"] as? ReadingAnchor)
+                        anchor: anchor)
     }
+
+    // MARK: Holding a replacement while a press is in progress
+
+    /// A re-rendered or reloaded PDF that arrived while a click or drag was in
+    /// progress on the page, waiting for the press to end.
+    ///
+    /// On macOS 27 PDFKit selects text through AppKit's `NSTextSelectionManager`,
+    /// which keeps an unretained reference into the document for the length of
+    /// the press. Swapping the document mid-drag freed it, and the press ending
+    /// crashed in `-[NSTextSelectionManager _updateSelectionFromGesture:...]`
+    /// (`objc_retain` on a freed object; 1.13.0, 2026-11-28, a Markdown file
+    /// saved by another program while Dan was selecting in it).
+    private var heldReplacement: (initial: Bool, anchor: ReadingAnchor?)?
+    private var heldReplacementTimer: Timer?
+
+    /// How long a replacement waits at most. A press never lasts this long in
+    /// practice; the limit only keeps a recognizer stuck in a began state from
+    /// freezing the view on an old revision forever.
+    static let replacementHoldLimit: TimeInterval = 10
+
+    /// True while a click, drag or touch that began on the reader view is
+    /// still going. A seam for tests, which cannot hold a real mouse button.
+    lazy var isPressInProgress: () -> Bool = { [weak self] in
+        guard let self, let window = self.window else { return false }
+        let view = self.pdfView
+        func busy(_ view: NSView) -> Bool {
+            view.gestureRecognizers.contains { $0.state == .began || $0.state == .changed }
+                || view.subviews.contains(where: busy)
+        }
+        if busy(view) { return true }
+        // A press PDFKit's recognizers have not yet claimed (still `.possible`)
+        // already has the selection manager tracking it.
+        guard NSEvent.pressedMouseButtons & 1 != 0, window.isKeyWindow else { return false }
+        let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return view.bounds.contains(point)
+    }
+
+    private func holdReplacement(initial: Bool, anchor: ReadingAnchor?) {
+        heldReplacement = (initial, anchor)
+        let deadline = Date().addingTimeInterval(Self.replacementHoldLimit)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isPressInProgress(), Date() < deadline { return }
+                self.releaseHeldReplacement()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        heldReplacementTimer = timer
+    }
+
+    private func releaseHeldReplacement() {
+        heldReplacementTimer?.invalidate()
+        heldReplacementTimer = nil
+        guard let held = heldReplacement else { return }
+        heldReplacement = nil
+        applyReplacement(initial: held.initial, anchor: held.anchor)
+    }
+
+    /// Whether a replacement is waiting for a press to end. For tests.
+    var isHoldingReplacement: Bool { heldReplacement != nil }
 
     /// Swap in a freshly rendered PDF, keeping the reading position, the page
     /// indicator, and any active search.
