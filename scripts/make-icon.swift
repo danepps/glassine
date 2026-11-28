@@ -19,6 +19,12 @@
 // rims with a tight soft glow); dark is its round-five D5 (graphite tile, neon
 // rim bloom, sheen at 50%).
 //
+// Since 2026-11-27 the fan is round seven's Wide Fan with a 2× outline and the
+// sheets at 0.95 (design/icon-variations-2026-11-27/ on the `design` branch):
+// the leaves spread about twice as far as before, step less between them, and
+// carry rims twice as heavy. The rims and their bloom are measured in tile
+// units, not scaled down with the sheets.
+//
 // Pure CoreGraphics + ImageIO so it runs as a plain script with no app bundle.
 
 import Foundation
@@ -114,7 +120,7 @@ let lightPalette = Palette(
     ink: rgb(38, 46, 58),
     sheen: rgb(255, 255, 255, 0.40),
     shadow: 0.46,
-    rimWidth: 8,
+    rimWidth: 16,                       // 2× round six's 8 (Wide Fan, 2026-11-27)
     // On a pale tile the dark row's wide bloom reads as a smear rather than an
     // edge, so the light crossing gets a tighter, weaker glow.
     glowBlur: 11, glowAlpha: 0.42
@@ -131,7 +137,7 @@ let darkPalette = Palette(
     ink: rgb(240, 244, 250),
     sheen: rgb(226, 238, 255, 0.16 * darkSheen),
     shadow: 0.26,
-    rimWidth: 9,
+    rimWidth: 18,                       // 2× round five's 9
     glowBlur: 20, glowAlpha: 0.65
 )
 
@@ -139,8 +145,15 @@ let darkPalette = Palette(
 
 let leafBase = CGRect(x: 266, y: 196, width: 492, height: 632)
 let leafFold: CGFloat = 112
-let leafRadius: CGFloat = 20
-let fanAngles: [CGFloat] = [0.20, 0.10, -0.02, -0.13]   // back leaf first
+let leafRadius: CGFloat = 20                             // not scaled with the sheets
+/// The sheets' size relative to `leafBase`, scaled about the tile's centre.
+/// The rules, fold, shadow and sheen scale with it; the rims do not.
+let leafScale: CGFloat = 0.95
+let fanAngles: [CGFloat] = [0.52, 0.27, 0.03, -0.21]   // back leaf first
+/// Each leaf's offset from the fan's middle, per step back to front …
+let fanStep = CGSize(width: 4, height: -2)
+/// … and the whole fan's, all in design units.
+let fanShift = CGSize(width: -9, height: 8)
 
 let ruleInset: CGFloat = 55                              // from the leaf's left edge
 let ruleWidths: [CGFloat] = [268, 340, 296, 340]         // top rule first
@@ -173,12 +186,15 @@ struct Tuning {
 
 func tuning(for side: Int) -> Tuning {
     switch side {
+    // The zooms divide out `leafScale` so the top leaf keeps the pixel size its
+    // rules were fitted to; the back leaves fan wider than the narrow fan's
+    // [0.16, 0] and [0.17, 0.09, 0] did, so the spread still reads.
     case 16:
-        return Tuning(leaves: 2, angles: [0.16, 0], zoom: 1.42, inset: 0.98,
+        return Tuning(leaves: 2, angles: [0.26, 0], zoom: 1.42 / leafScale, inset: 0.98,
                       minRim: 1, minRule: 2, rulePitch: 3, snap: true,
                       glow: false, shadow: false, underRules: false)
     case 32:
-        return Tuning(leaves: 3, angles: [0.17, 0.09, 0], zoom: 1.16, inset: 0.94,
+        return Tuning(leaves: 3, angles: [0.38, 0.19, 0], zoom: 1.16 / leafScale, inset: 0.94,
                       minRim: 1, minRule: 2, rulePitch: 3, snap: true,
                       underRules: false)
     case 64:
@@ -305,6 +321,7 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
     let tile = CGRect(x: origin, y: origin, width: inner, height: inner)
     let u = inner / 1024                 // design unit → pixels, tile scale
     let g = u * t.zoom                   // … and for the artwork on the tile
+    let p = g * leafScale                // … and for what scales with the sheets
     func snapped(_ v: CGFloat) -> CGFloat { t.snap ? v.rounded() : v }
 
     // Design space → pixels, zoomed about the centre of the tile.
@@ -341,6 +358,11 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
 
     // ------------------------------------------------------------- the fan
     let kept = min(t.leaves, fanAngles.count)
+    let sheet = CGRect(x: 512 - (512 - leafBase.minX) * leafScale,
+                       y: 512 - (512 - leafBase.minY) * leafScale,
+                       width: leafBase.width * leafScale,
+                       height: leafBase.height * leafScale)
+    let middle = CGFloat(fanAngles.count - 1) / 2
     var leaves: [Leaf] = []
     for position in 0..<kept {
         // Keep the front-most leaves: dropping one at 32 px drops the leaf
@@ -349,8 +371,10 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
         let angle = t.angles.map { $0[position] } ?? fanAngles[design]
         // Built in pixel space rather than transformed from the design, so the
         // straightened top leaf of a small tile can have whole-pixel edges.
-        var rect = leafBase
-            .offsetBy(dx: CGFloat(design) * 6 - 9, dy: CGFloat(design) * -4)
+        let step = CGFloat(design) - middle
+        var rect = sheet
+            .offsetBy(dx: step * fanStep.width + fanShift.width,
+                      dy: step * fanStep.height + fanShift.height)
             .applying(toTile)
         if t.snap {
             rect = CGRect(x: rect.minX.rounded(), y: rect.minY.rounded(),
@@ -359,14 +383,14 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
         var spin = CGAffineTransform(translationX: rect.midX, y: rect.midY)
             .rotated(by: angle)
             .translatedBy(x: -rect.midX, y: -rect.midY)
-        let path = pagePath(rect, fold: leafFold * g, radius: leafRadius * g)
+        let path = pagePath(rect, fold: leafFold * p, radius: leafRadius * g)
         leaves.append(Leaf(design: design, rect: rect, angle: angle,
                            path: path.copy(using: &spin)!))
     }
 
     let rimWidth = max(t.minRim, palette.rimWidth * g)
-    let ruleH = max(t.minRule, snapped(ruleHeight * g))
-    let rulePitch = t.rulePitch ?? (ruleOffsets[0] - ruleOffsets[1]) * g
+    let ruleH = max(t.minRule, snapped(ruleHeight * p))
+    let rulePitch = t.rulePitch ?? (ruleOffsets[0] - ruleOffsets[1]) * p
 
     ctx.saveGState()
     ctx.addPath(tilePath)
@@ -379,7 +403,7 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
         // something to cast from; the backdrop draw covers it.
         if t.shadow {
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -18 * g), blur: 34 * g,
+            ctx.setShadow(offset: CGSize(width: 0, height: -18 * p), blur: 34 * p,
                           color: rgb(0, 0, 0, palette.shadow))
             fill(leaf.path, rgb(0, 0, 0), in: ctx)
             ctx.restoreGState()
@@ -397,7 +421,7 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
                                locations: [0, 1])!
         let sheenTop = leaf.path.boundingBox.maxY
         ctx.drawLinearGradient(sheen, start: CGPoint(x: 0, y: sheenTop),
-                               end: CGPoint(x: 0, y: sheenTop - 170 * g), options: [])
+                               end: CGPoint(x: 0, y: sheenTop - 170 * p), options: [])
         ctx.restoreGState()
 
         // The rim is opaque and wider than the neutral sheet edge underneath it,
@@ -444,13 +468,13 @@ func render(side: Int, dark: Bool, fullBleed: Bool) -> CGImage {
         // rules and forcing their pitch at small sizes does not walk it up the
         // page.
         let blockHeight = rulePitch * 3 + ruleH
-        let firstY = snapped(leaf.rect.minY + ruleCentre * g + blockHeight / 2 - ruleH)
+        let firstY = snapped(leaf.rect.minY + ruleCentre * p + blockHeight / 2 - ruleH)
         // At 16 px the design's 55 pt margin is a single pixel, which puts the
         // rules against the rim; they are held off it and trimmed to fit.
-        let margin = max(ruleInset * g, rimWidth + 1)
+        let margin = max(ruleInset * p, rimWidth + 1)
         let x = snapped(leaf.rect.minX + margin)
         for index in 0..<4 {
-            let width = max(3, min(snapped(ruleWidths[index] * g),
+            let width = max(3, min(snapped(ruleWidths[index] * p),
                                    snapped(leaf.rect.width - 2 * margin)))
             let rect = CGRect(x: x, y: firstY - CGFloat(index) * rulePitch,
                               width: width, height: ruleH)

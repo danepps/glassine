@@ -289,7 +289,7 @@ outline, and position memory need to know nothing about it.
 
 ## Icon
 
-Four fanned sheets of glassine, the front one ruled in red, orange, violet and
+Four widely fanned, heavily outlined sheets of glassine, the front one ruled in red, orange, violet and
 blue (the Spectrum palette, shared with Dubitante): a near-white tile in light, a graphite one with the rims blooming in dark.
 `Support/Glassine.icon` is an Icon Composer package with those two appearances,
 compiled by `scripts/make-icon.sh` into `Support/Assets.car` (macOS 26 uses it

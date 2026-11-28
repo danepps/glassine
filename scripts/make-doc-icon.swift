@@ -64,7 +64,9 @@ let paperColor = rgb(255, 255, 255)
 let foldColor = rgb(212, 219, 229)
 let inkColor = rgb(38, 46, 58)              // #262E3A, the app icon's slate
 let rimColor = ruleColors[0]                // red, as on the app icon's top leaf
-let rimWidth: CGFloat = 9
+// 2× the original 9, matching the app icon's Wide Fan outline (2026-11-27).
+// Below 128 px the whole-pixel floor keeps it at 1 px, as before.
+let rimWidth: CGFloat = 18
 
 // MARK: - Per-size tuning
 
