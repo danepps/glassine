@@ -85,7 +85,7 @@ if ! xcrun notarytool history --keychain-profile notary >/dev/null 2>&1; then
 fi
 # Checked here rather than discovered by generate_appcast after a notarization
 # round trip. Never fix this with bare generate_keys; import the existing key
-# (HANDOFF.md, "Signing on both Macs").
+# (HANDOFF.md, "Signing on any Mac").
 if ! security find-generic-password -a ed25519 >/dev/null 2>&1; then
   echo "Sparkle EdDSA private key (keychain account 'ed25519') not on this Mac" >&2
   exit 1

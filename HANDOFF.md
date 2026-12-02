@@ -16,9 +16,10 @@ macOS 26 (Tahoe) with Swift 6.3 / Xcode 26.
 2026-09-05, bundle id `com.epps.Folio` → `com.epps.Glassine`, GitHub repo
 `danepps/pdfreader` → `danepps/glassine` (GitHub redirects the old name). Notes
 below that describe past work say "Folio" where that is what happened; anything
-naming a file, symbol, identifier or URL is current and says Glassine. The two
-local checkouts: `~/ClaudeCode/glassine` on the
-MacBook (renamed from `pdf` 2026-11-16) and `~/ClaudeCode/pdfreader` on the Studio.
+naming a file, symbol, identifier or URL is current and says Glassine. Local
+checkouts: `~/ClaudeCode/glassine` on both MacBooks (renamed from `pdf`
+2026-11-16) and `~/ClaudeCode/pdfreader` on the Studio. **Every one of Dan's
+Macs can build and cut a release**; see "Signing on any Mac" for the list.
 
 Dan's stated requirements, all met as of this handoff:
 
@@ -2541,7 +2542,7 @@ swift scripts/make-doc-icon.swift --pdf   # regenerate the matching PDF icon
 ./release.sh 1.0.1         # cut a release (see "Signing, notarization, updates")
 ```
 
-- Repo lives at `~/ClaudeCode/glassine` on the MacBook (folder renamed from `pdf` 2026-11-16) and `~/ClaudeCode/pdfreader` on the Studio. Use absolute paths from whichever root you're in.
+- Repo lives at `~/ClaudeCode/glassine` on both MacBooks (folder renamed from `pdf` 2026-11-16) and `~/ClaudeCode/pdfreader` on the Studio. Use absolute paths from whichever root you're in. All three Macs can release (see "Signing on any Mac").
 - Always run the `.app`, never the bare binary: NSDocument needs Info.plist.
 - Dependencies are Sparkle and swift-markdown; the latter is pinned by commit
   (currently `27b7fc1a`) because its manifest depends on swift-cmark by branch.
@@ -3223,9 +3224,8 @@ dependency, currently 2.9.6).
   minutes. Without it `spctl` reports "Unnotarized Developer ID", which is
   expected on a plain build.
 
-**Three secrets, held only in the login keychains of both Macs** (the Studio
-throughout; the M2 MacBook Pro since 2026-09-05, when the EdDSA key was
-imported — see "Signing on both Macs"): the
+**Three secrets, held only in the login keychains of Dan's Macs** (every
+Mac listed in "Signing on any Mac" has all three): the
 Developer ID Application certificate + private key, the `notary` notarytool
 credential profile, and the Sparkle **EdDSA private key** (account `ed25519`,
 created by Sparkle's `generate_keys`). The matching public key is checked into
@@ -3276,27 +3276,40 @@ were ever offered one. It must not be. Practical consequence: the copies of
 Folio already in `/Applications` are replaced by hand, once, and never update
 again. Do not add an entry to `appcast.xml` and do not point `release.sh` at it.
 
-### Signing on both Macs
+### Signing on any Mac
 
-Status 2026-09-04: the MacBook (repo at `~/ClaudeCode/glassine`) has the Developer
-ID certificate and the `notary` profile and notarizes fine, but **not** the
-Sparkle EdDSA key, so `release.sh` stops in preflight there. A release attempt
-that day ran all the way through notarization before `generate_appcast` found
-the key missing; preflight now checks for it first. To finish the setup, do
-step 5 below the next time both machines are at hand. The key cannot be
-regenerated (see above), and iCloud Keychain does not sync it — it is a plain
-login-keychain item — so it has to be exported and imported by hand, once.
-Steps 1–4 are kept for setting up any further machine.
+**Every Mac Dan uses can build and release.** All three hold all three
+secrets, and `./release.sh --check` is the test:
+
+| Mac | Repo | All three secrets since | Last `--check` passed |
+|---|---|---|---|
+| Mac Studio | `~/ClaudeCode/pdfreader` | the start (original release Mac) | — |
+| M2 MacBook Pro | `~/ClaudeCode/glassine` | 2026-09-05 | — |
+| PROLED MacBook Pro (Mac17,13) | `~/ClaudeCode/glassine` | 2026-11-26 (released 1.13.0, 1.13.1) | 2026-12-02 |
+
+Whichever Mac you're at: `git pull` on `main`, `./release.sh --check` (as the
+**only** argument), then `./release.sh <version> [notes]`. The release pushes
+its tag, commit and appcast, so another Mac's preflight refuses to run until it
+has pulled them; two Macs cannot publish the same version. Update this table
+when a Mac is added, retired, or passes `--check`.
+
+The secrets don't sync. iCloud Keychain does not carry any of them (the
+Sparkle key and the certificate are plain login-keychain items; the `notary`
+profile is per-Mac), so a new Mac gets each one by hand, once, with the steps
+below. If a Mac fails preflight on the Sparkle key, **import the existing key;
+never run bare `generate_keys`** (see above).
+
+**Setting up another Mac:**
 
 1. `git pull`; Xcode 26 / Swift 6.3 installed; `gh auth status` shows you
    logged in. **`./build.sh --adhoc` needs none of steps 2–5** — that's the
    normal development path and it works out of the box.
-2. **Developer ID certificate.** On *this* Mac: Keychain Access → My
-   Certificates → "Developer ID Application: Daniel Epps (82H77TF7AH)" →
-   right-click → Export as `.p12` with a password. AirDrop it; don't email it.
-   On the MacBook double-click the `.p12` to import into the login keychain,
-   then confirm: `security find-identity -v -p codesigning` must list exactly
-   that identity as valid.
+2. **Developer ID certificate.** On a Mac that already releases: Keychain
+   Access → My Certificates → "Developer ID Application: Daniel Epps
+   (82H77TF7AH)" → right-click → Export as `.p12` with a password. AirDrop it;
+   don't email it. On the new Mac double-click the `.p12` to import into the
+   login keychain, then confirm: `security find-identity -v -p codesigning`
+   must list exactly that identity as valid.
 3. **If step 2 reports "0 valid identities"**, Apple's current intermediates
    are missing (this Mac was missing them too until Xcode installed them).
    Download and double-click
@@ -3311,14 +3324,17 @@ Steps 1–4 are kept for setting up any further machine.
    `LC_ALL=C sed -i '' '/notarytool store-credentials/d' ~/.zsh_history`.
    Verify: `xcrun notarytool history --keychain-profile notary`.
 5. **Sparkle EdDSA key.** The artifact path only exists after a first
-   `./build.sh` has resolved the package. On this Mac:
-   `~/ClaudeCode/pdfreader/.build/artifacts/sparkle/Sparkle/bin/generate_keys -x ~/glassine_eddsa_key`.
-   Transfer privately, then on the MacBook:
-   `~/ClaudeCode/glassine/.build/artifacts/sparkle/Sparkle/bin/generate_keys -f ~/glassine_eddsa_key`
-   and delete the file on both machines. Do **not** run bare `generate_keys`
-   there — it would mint a second key that no shipped app trusts.
-6. **End to end:** `./build.sh --notarize` should finish with `accepted` and
-   `source=Notarized Developer ID`.
+   `./build.sh` has resolved the package. On a Mac that already releases:
+   `<repo>/.build/artifacts/sparkle/Sparkle/bin/generate_keys -x ~/glassine_eddsa_key`.
+   Transfer privately (AirDrop, or a file on the Desktop or OneDrive root that
+   is trashed right after), then on the new Mac:
+   `<repo>/.build/artifacts/sparkle/Sparkle/bin/generate_keys -f ~/glassine_eddsa_key`.
+   Confirm `generate_keys -p` prints the `SUPublicEDKey` above, then delete
+   the file on both machines. Do **not** run bare `generate_keys` there — it
+   would mint a second key that no shipped app trusts.
+6. **End to end:** `./release.sh --check` prints `preflight OK`, and
+   `./build.sh --notarize` finishes with `accepted` and
+   `source=Notarized Developer ID`. Add the Mac to the table above.
 
 ## Releasing to TestFlight (iOS)
 
@@ -3699,7 +3715,7 @@ in the site's `next.config.ts`; the canonical URL stays on danepps.com.
   "definitely keep fable for big picture thinking."
 - **Never `cd` in Bash**; absolute paths only (his permission rules depend on
   it). Scratch files go in the session scratchpad, not the repo.
-- Commit identity is the global git config on both Macs, `Dan Epps
+- Commit identity is the global git config on every Mac, `Dan Epps
   <dse@danepps.com>` (set 2026-09-05; no repo-local override). Earlier commits
   carry dsepps@gmail.com, which now maps to the danepps GitHub account too.
   Commit/push only when he asks; he has asked for pushes here.
