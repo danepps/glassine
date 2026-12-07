@@ -59,7 +59,7 @@ struct HighlightMarkdownTests {
         let markdown = HighlightMarkdown.render(excerpts, title: "A [draft]", sourceURL: source)
         #expect(markdown.contains(#"A \*quote\* \[link\](https://example.com) \<b\>bold\</b\>"#))
         #expect(markdown.contains("**Note:** \\# Heading\n1\\. item\n\\- item\n\\`code\\`"))
-        #expect(markdown.contains(#"Source: A \[draft\] \#1.pdf"#))
+        #expect(markdown.contains(##"Source: A \[draft\] \#1.pdf"##))
         #expect(markdown.contains("Pink · Page 2"))
         #expect(!markdown.contains("file:"))
         #expect(!markdown.contains("\r"))
