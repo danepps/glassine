@@ -23,6 +23,8 @@ enum MainMenu {
         NSApp.windowsMenu = windows
 
         let help = NSMenu(title: "Help")
+        add(help, "Acknowledgments", #selector(AppDelegate.showAcknowledgments(_:)),
+            target: appDelegate)
         main.addItem(submenu(help))
         NSApp.helpMenu = help
 
@@ -62,7 +64,7 @@ enum MainMenu {
 
     private static func appMenu(appDelegate: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Glassine")
-        add(menu, "About Glassine", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        add(menu, "About Glassine", #selector(AppDelegate.showAboutPanel(_:)), target: appDelegate)
         menu.addItem(.separator())
         // Explicit target: Sparkle's controller is not in the responder chain.
         add(menu, "Check for Updates…",

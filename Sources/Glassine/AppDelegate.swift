@@ -169,6 +169,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         RecentsWindowController.shared.show()
     }
 
+    // MARK: About and acknowledgments
+
+    /// The standard About panel, with a credits line naming the bundled
+    /// open-source components and where their licenses are. The colour is set
+    /// explicitly because the panel draws credits in whatever colour the
+    /// attributed string carries, and plain black is unreadable in dark mode.
+    @objc func showAboutPanel(_ sender: Any?) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let credits = NSAttributedString(
+            string: "Includes Sparkle, Swift Markdown and cmark-gfm. "
+                + "Help ▸ Acknowledgments has their licenses.",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph,
+            ])
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+
+    /// Opens the bundled licenses (Support/Acknowledgments.txt, copied in by
+    /// build.sh) in the user's default text viewer.
+    @objc func showAcknowledgments(_ sender: Any?) {
+        guard let url = Bundle.main.url(forResource: "Acknowledgments", withExtension: "txt") else {
+            NSSound.beep()
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     // MARK: Menu actions
 
     @objc func setAppearance(_ sender: NSMenuItem) {

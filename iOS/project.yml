@@ -48,6 +48,10 @@ targets:
       # UserDefaults and file timestamps and nothing else.
       - path: Support/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # The licenses of the bundled open-source components, shared with the
+      # Mac app and shown by Settings ▸ Acknowledgments.
+      - path: ../Support/Acknowledgments.txt
+        buildPhase: resources
     dependencies:
       - package: GlassineCore
         product: GlassineCore

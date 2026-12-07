@@ -5,15 +5,41 @@
 
 Unzip it and drag Glassine to Applications. It updates itself after that.
 
-A small, fast, native macOS PDF reader that also opens Markdown. Swift + AppKit
-+ PDFKit, no Electron, no storyboards. WebKit typesets Markdown into pages;
-macOS's Quick Look viewer displays Markdown previews in Finder. Built because
-PDF Expert got slow.
+A small, fast, native macOS reader for PDFs and Markdown. Swift + AppKit +
+PDFKit, no Electron, no storyboards, and no web view on screen. Free and
+MIT-licensed. Built because PDF Expert got slow.
 
-Renamed from **Folio** at 1.1.0; the bundle identifier changed with it, so the
-first launch carries your Folio settings, reading positions and custom Markdown
-styles across, and an installed Folio has to be replaced by hand rather than
-updated in place.
+![Glassine in dark mode showing the Supreme Court's slip opinion in Jack Daniel's Properties v. VIP Products. The page is inverted to white text on black, every instance of "Bad Spaniels" is marked in green, and the sidebar lists all 29 matches with their pages.](docs/images/reader-dark.webp)
+
+*Dark mode inverts the page itself, so a slip opinion reads white on black.
+Find marks every match and lists them all in the sidebar.*
+
+![Glassine in light mode showing a Markdown memo about the Bad Spaniels case typeset into a Letter page with a table and a footnote. The sidebar lists the memo's headings, and a word count sits under the file name.](docs/images/reader-markdown.webp)
+
+*A Markdown memo, typeset into pages, with the outline sidebar and a word
+count in the title bar.*
+
+## What sets it apart
+
+- **Markdown as real pages.** A `.md` file is typeset into Letter pages (or one
+  continuous column) in one of six print styles or your own CSS, then read in
+  the same viewer as your PDFs: footnotes, live heading links, and long tables
+  that repeat their headers across page breaks. It re-renders when the file
+  changes on disk.
+- **Dark mode that inverts the page, not just the window,** with black,
+  charcoal or gray paper and a brightness control for reading at night.
+- **Reader Mode** trims the margins off PDF pages for reading, without changing
+  the file.
+- **Highlights and notes** saved into the PDF, and exported as Markdown.
+- **Markdown previews in Finder.** Press Space on a `.md` file to see it in
+  Glassine's typography.
+- **An iPad and iPhone version** of the same reader, on TestFlight for now.
+
+No analytics. The Mac app's only network request is its update check (Sparkle,
+against this repository's feed), and Markdown documents cannot load remote
+images or scripts.
+
+## Features
 
 - **Dark mode that inverts the page.** Follows the system appearance; in dark
   mode the PDF content itself renders light-on-dark, not just the window chrome.
@@ -214,6 +240,7 @@ checked in.
 Package.swift                 Swift Package for the Mac app (depends on Core/)
 Support/Info.plist            bundle metadata, PDF and Markdown document types
 Support/QuickLook/            preview extension metadata and sandbox entitlements
+Support/Acknowledgments.txt   licenses of Sparkle, Swift Markdown and swift-cmark, bundled in both apps
 Sources/GlassineQuickLook/    Markdown Quick Look provider, embedded by build.sh
 Support/Glassine.icon, .icns, Assets.car   app icon sources and compiled variants
 build.sh                      assembles build/Glassine.app
@@ -311,6 +338,17 @@ sheet of the same family, red-rimmed, with an M↓ over the four rules.
 registered in `Support/Info.plist`. At 16 px the marks simplify to M and P;
 larger sizes retain the full marks and colored rules.
 
+## History
+
+Renamed from **Folio** at 1.1.0; the bundle identifier changed with it, so the
+first launch carries your Folio settings, reading positions and custom Markdown
+styles across, and an installed Folio has to be replaced by hand rather than
+updated in place.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The licenses of the bundled open-source components
+(Sparkle, Swift Markdown and swift-cmark) are in
+[Support/Acknowledgments.txt](Support/Acknowledgments.txt), which ships inside
+both apps: Help ▸ Acknowledgments on the Mac, Settings ▸ Acknowledgments on
+iPad and iPhone.
