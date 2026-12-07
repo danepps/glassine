@@ -199,6 +199,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSWorkspace.shared.open(url)
     }
 
+    /// Help ▸ Glassine Website: the product page, in the default browser.
+    @objc func openWebsite(_ sender: Any?) {
+        NSWorkspace.shared.open(SupportLinks.website)
+    }
+
+    /// Help ▸ Report a Problem…: a new GitHub issue with this app's version
+    /// and the macOS version already filled in.
+    @objc func reportProblem(_ sender: Any?) {
+        NSWorkspace.shared.open(SupportLinks.reportProblemForThisApp)
+    }
+
     // MARK: Menu actions
 
     @objc func setAppearance(_ sender: NSMenuItem) {
