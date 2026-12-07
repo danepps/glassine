@@ -129,7 +129,7 @@ images or scripts.
   Done saves the comment with the PDF, and Cancel discards the draft. Notes
   support Undo/Redo and appear beneath their passages in the sidebar. Select
   multiple rows with Shift or Command, then Copy (or ⌘C) to copy their quotations,
-  notes and page links as Markdown. Export… or File ▸ Export Highlights as
+  notes and page references as Markdown. Export… or File ▸ Export Highlights as
   Markdown… exports every highlight, grouped by page.
   Changes save automatically after 1.5 seconds without another edit. ⌘S saves
   immediately, and closing or quitting saves pending changes before proceeding.

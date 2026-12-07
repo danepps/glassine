@@ -112,22 +112,50 @@ extension MacAppTests {
             }
         }
 
-        @Test("An outside rewrite wins over highlights not yet saved, and they are not saved over it")
+        @Test("An outside rewrite wins over highlights not yet saved; they are offered back and not saved over it")
         func outsideRewriteBeatsPendingHighlights() async throws {
             try await withDocument { document, url in
                 let pdf = try #require(document.pdf)
-                #expect(try highlight(document) > 0)
+                let added = try highlight(document)
+                #expect(added > 0)
                 #expect(document.isDocumentEdited)
+                var offered: (markdown: String, count: Int)?
+                document.lostHighlightsHandler = { markdown, count in offered = (markdown, count) }
                 let rebuilt = try Self.pdfData(pages: 4)
                 try rebuilt.write(to: url, options: .atomic)
                 try await waitUntil { document.pdf !== pdf }
                 #expect(document.pdf?.pageCount == 4)
                 #expect(!document.isDocumentEdited)
                 #expect(document.savedHighlights.isEmpty)
+                let lost = try #require(offered)
+                #expect(lost.count == added)
+                #expect(lost.markdown.contains("# Highlights"))
+                #expect(lost.markdown.contains("document to reload"))
                 // Past the 1.5 s highlight debounce: the cancelled save must not
                 // have written the old pages back.
                 try await Task.sleep(for: .milliseconds(1800))
                 #expect(try Data(contentsOf: url) == rebuilt)
+                #expect(!document.isDocumentEdited)
+            }
+        }
+
+        @Test("An outside rewrite after highlights were saved offers nothing back")
+        func outsideRewriteAfterSaveOffersNothing() async throws {
+            try await withDocument { document, url in
+                #expect(try highlight(document) > 0)
+                var saved = false
+                document.flushHighlights { _ in saved = true }
+                try await waitUntil { saved }
+                #expect(!document.isDocumentEdited)
+                // Past the watcher's debounce, so our own save has settled.
+                try await Task.sleep(for: .milliseconds(700))
+                var offered = false
+                document.lostHighlightsHandler = { _, _ in offered = true }
+                let pdf = try #require(document.pdf)
+                try Self.pdfData(pages: 3).write(to: url, options: .atomic)
+                try await waitUntil { document.pdf !== pdf }
+                #expect(document.pdf?.pageCount == 3)
+                #expect(!offered)
             }
         }
     }

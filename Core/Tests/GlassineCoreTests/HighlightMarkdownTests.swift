@@ -16,7 +16,7 @@ struct HighlightMarkdownTests {
         let expected = """
         # Highlights — Reading
 
-        Source: [Reading.pdf](<file:///Papers/Reading.pdf>)
+        Source: Reading.pdf
 
         3 highlights, 2 notes.
 
@@ -26,13 +26,13 @@ struct HighlightMarkdownTests {
 
         **Note:** Compare the later holding.
 
-        Yellow · [Page 1](<file:///Papers/Reading.pdf#page=1>)
+        Yellow · Page 1
 
         ---
 
         > Second passage.
 
-        Blue · [Page 1](<file:///Papers/Reading.pdf#page=1>)
+        Blue · Page 1
 
         ---
 
@@ -44,7 +44,7 @@ struct HighlightMarkdownTests {
 
         Another paragraph.
 
-        Green · [Page iv · PDF 4](<file:///Papers/Reading.pdf#page=4>)
+        Green · Page iv · PDF 4
 
         ---
         """ + "\n"
@@ -59,8 +59,24 @@ struct HighlightMarkdownTests {
         let markdown = HighlightMarkdown.render(excerpts, title: "A [draft]", sourceURL: source)
         #expect(markdown.contains(#"A \*quote\* \[link\](https://example.com) \<b\>bold\</b\>"#))
         #expect(markdown.contains("**Note:** \\# Heading\n1\\. item\n\\- item\n\\`code\\`"))
-        #expect(markdown.contains("(<" + source.absoluteString + "#page=2>)"))
+        #expect(markdown.contains(#"Source: A \[draft\] \#1.pdf"#))
+        #expect(markdown.contains("Pink · Page 2"))
+        #expect(!markdown.contains("file:"))
         #expect(!markdown.contains("\r"))
+    }
+
+    @Test("No parent folder or file URL appears in the output")
+    func noPath() {
+        let source = URL(fileURLWithPath: "/Users/reader/Matters/Example Client/Brief.pdf")
+        let markdown = HighlightMarkdown.render([
+            HighlightExcerpt(text: "A passage.", note: "A note.", pageIndex: 2, pageLabel: "3", color: "Yellow")
+        ], title: "Brief", sourceURL: source)
+        #expect(markdown.contains("Source: Brief.pdf"))
+        #expect(markdown.contains("Yellow · Page 3"))
+        #expect(!markdown.contains("Example Client"))
+        #expect(!markdown.contains("Example%20Client"))
+        #expect(!markdown.contains("file:"))
+        #expect(!markdown.contains("]("))
     }
 
     @Test("Image-only highlights export notes without inventing quoted text")

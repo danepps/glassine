@@ -727,7 +727,8 @@ extension MacAppTests {
             let copied = try #require(pasteboard.string(forType: .string))
             #expect(copied.contains("2 highlights, 1 note."))
             #expect(copied.contains("**Note:** Useful for the introduction."))
-            #expect(copied.contains("#page=1") && copied.contains("#page=2"))
+            #expect(copied.components(separatedBy: "\n## ").count == 3) // One heading per page.
+            #expect(!copied.contains("file:"))
             sidebar.table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
             sidebar.copySelectedHighlights(to: pasteboard)
             let one = try #require(pasteboard.string(forType: .string))
