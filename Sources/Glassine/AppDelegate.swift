@@ -269,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// Hand LaunchServices this copy of Glassine as the handler for .md files.
+    @MainActor
     @objc func makeDefaultMarkdownApp(_ sender: NSMenuItem) {
         DefaultAppPrompt.makeDefault(DefaultAppPrompt.kinds.filter {
             $0.type == GlassineDocument.markdownType
@@ -277,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Glassine ▸ Make Glassine the Default Reader…: the first-launch offer,
     /// on demand.
+    @MainActor
     @objc func offerDefaultApp(_ sender: NSMenuItem) {
         DefaultAppPrompt.offerFromMenu()
     }

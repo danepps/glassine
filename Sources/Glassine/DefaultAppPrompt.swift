@@ -21,7 +21,7 @@ enum DefaultAppPrompt {
         let noun: String
     }
 
-    static let kinds = [
+    nonisolated static let kinds = [
         Kind(type: GlassineDocument.markdownType, label: "Markdown files (.md)",
              noun: "Markdown files"),
         Kind(type: .pdf, label: "PDF files", noun: "PDF files"),
@@ -32,14 +32,14 @@ enum DefaultAppPrompt {
     /// leaves the offer for the next launch.
     static let askedKey = "defaultAppPromptShown"
 
-    static func isDefault(for type: UTType) -> Bool {
+    nonisolated static func isDefault(for type: UTType) -> Bool {
         guard let handler = NSWorkspace.shared.urlForApplication(toOpen: type),
               let identifier = Bundle(url: handler)?.bundleIdentifier
         else { return false }
         return identifier == Bundle.main.bundleIdentifier
     }
 
-    static var isDefaultForAll: Bool { kinds.allSatisfy { isDefault(for: $0.type) } }
+    nonisolated static var isDefaultForAll: Bool { kinds.allSatisfy { isDefault(for: $0.type) } }
 
     /// Preview builds deliberately claim no file types (build.sh sets their
     /// ranks to None), so they never ask.
