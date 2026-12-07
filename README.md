@@ -146,9 +146,16 @@ identifier, and does not claim default document associations. The preview's
 extension appears as **Glassine Preview Markdown** in System Settings.
 It can be signed and notarized with `./build.sh --preview --notarize`.
 
-Drag `build/Glassine.app` to `/Applications` if you want it in Launchpad, then
-right-click a PDF ▸ Get Info ▸ Open With to make it the default. For Markdown
-there is a menu item: Markdown ▸ Open Markdown Files with Glassine by Default.
+Drag `build/Glassine.app` to `/Applications` if you want it in Launchpad. The
+first time it is launched from there, Glassine offers to become the app that
+opens Markdown and PDF files, with a checkbox for each; it asks only about the
+types another app still opens, and only once (Not Now counts as an answer).
+Glassine ▸ Make Glassine the Default Reader… brings the offer back, and
+Markdown ▸ Open Markdown Files with Glassine by Default does Markdown alone.
+macOS has no install step for a dragged-in app, and a handler the user picked
+always wins, so Glassine cannot claim these types silently. A copy launched
+straight from a quarantined download (App Translocation) and the
+`--preview` build never ask.
 
 For Finder previews, install Glassine in `/Applications` and open it once.
 In **System Settings ▸ General ▸ Login Items & Extensions ▸ Quick Look**, enable
@@ -228,6 +235,7 @@ Core/                         GlassineCore: the logic both apps share, with its 
 Sources/Glassine/             the Mac app (AppKit)
   main.swift                  NSApplication bootstrap
   AppDelegate.swift           launch behavior, menu actions, Folio migration
+  DefaultAppPrompt.swift      first-launch offer to open Markdown and PDF files
   MainMenu.swift              menu bar, built in code
   GlassineDocument.swift      NSDocument wrapper around PDFDocument (PDF or Markdown)
   MarkdownRenderer.swift      offscreen WKWebView + NSPrintOperation that typesets HTML into a PDF
