@@ -33,7 +33,8 @@ count in the title bar.*
 - **Highlights and notes** saved into the PDF, and exported as Markdown.
 - **Markdown previews in Finder.** Press Space on a `.md` file to see it in
   Glassine's typography.
-- **An iPad and iPhone version** of the same reader, on TestFlight for now.
+- **An iPad and iPhone version** of the same reader, in beta on TestFlight.
+  Email [dse@danepps.com](mailto:dse@danepps.com) for an invite.
 
 No analytics. The Mac app's only network request is its update check (Sparkle,
 against this repository's feed), and Markdown documents cannot load remote
@@ -225,7 +226,8 @@ launches, a Recents launch screen, and Markdown typeset by WebKit into real PDF
 pages in the six built-in styles plus any `.css` you drop into Files ▸ On My
 iPad ▸ Glassine ▸ Styles. On iPad it is a split view with Recents, Thumbnails
 and Contents panes and hardware-keyboard paging; on iPhone the same panes are a
-sheet. It is **on TestFlight for now**, not the App Store. To build it from
+sheet. It is **in beta on TestFlight**, not yet on the App Store: email
+[dse@danepps.com](mailto:dse@danepps.com) for an invite. To build it from
 source you need Xcode 26 and `xcodegen` (`brew install xcodegen`), then
 `./build-ios.sh --sim "iPad Pro 11-inch (M5)" --run`; `./build-ios.sh --test`
 runs the XCUITest suite, and `./build-ios.sh --device` builds for a paired
