@@ -63,13 +63,16 @@ enum MainMenu {
     // MARK: Menus
 
     private static func appMenu(appDelegate: AppDelegate) -> NSMenu {
-        let updater = appDelegate.updaterController
         let menu = NSMenu(title: "Glassine")
         add(menu, "About Glassine", #selector(AppDelegate.showAboutPanel(_:)), target: appDelegate)
         menu.addItem(.separator())
         // Explicit target: Sparkle's controller is not in the responder chain.
         add(menu, "Check for Updates…",
-            #selector(SPUStandardUpdaterController.checkForUpdates(_:)), target: updater)
+            #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+            target: appDelegate.updaterController)
+        // Checked once Glassine opens both Markdown and PDF files.
+        add(menu, "Make Glassine the Default Reader…",
+            #selector(AppDelegate.offerDefaultApp(_:)), target: appDelegate)
         menu.addItem(.separator())
         add(menu, "Hide Glassine", #selector(NSApplication.hide(_:)), key: "h")
         add(menu, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)),

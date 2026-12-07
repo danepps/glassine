@@ -87,9 +87,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchCheckDelay) { [weak self] in
             self?.showRecentsIfNoDocuments()
         }
+        // Later still, so a document opened from the Finder has its window to
+        // carry the sheet rather than having it land on a Recents window that
+        // is about to go away.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.defaultAppOfferDelay) {
+            MainActor.assumeIsolated { DefaultAppPrompt.offerAtLaunchIfNeeded() }
+        }
     }
 
     private static let launchCheckDelay = 0.2
+    private static let defaultAppOfferDelay = 1.0
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
@@ -292,30 +299,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// Hand LaunchServices this copy of Glassine as the handler for .md files.
+    @MainActor
     @objc func makeDefaultMarkdownApp(_ sender: NSMenuItem) {
-        NSWorkspace.shared.setDefaultApplication(
-            at: Bundle.main.bundleURL,
-            toOpen: GlassineDocument.markdownType
-        ) { error in
-            guard let error else { return }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    let alert = NSAlert(error: error)
-                    alert.messageText = "Could not make Glassine the default Markdown app."
-                    alert.runModal()
-                }
-            }
-        }
+        DefaultAppPrompt.makeDefault(DefaultAppPrompt.kinds.filter {
+            $0.type == GlassineDocument.markdownType
+        })
     }
 
-    /// True when the Markdown handler LaunchServices reports is this app. The
-    /// comparison is by bundle identifier, not path: the copy in build/ and the
-    /// copy in /Applications are the same app as far as the user is concerned.
-    private var isDefaultMarkdownApp: Bool {
-        guard let handler = NSWorkspace.shared.urlForApplication(toOpen: GlassineDocument.markdownType),
-              let identifier = Bundle(url: handler)?.bundleIdentifier
-        else { return false }
-        return identifier == Bundle.main.bundleIdentifier
+    /// Glassine ▸ Make Glassine the Default Reader…: the first-launch offer,
+    /// on demand.
+    @MainActor
+    @objc func offerDefaultApp(_ sender: NSMenuItem) {
+        DefaultAppPrompt.offerFromMenu()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -349,7 +344,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(decreaseMarkdownFontSize(_:)):
             return Prefs.markdownFontSize != Prefs.markdownFontSizes.first
         case #selector(makeDefaultMarkdownApp(_:)):
-            menuItem.state = isDefaultMarkdownApp ? .on : .off
+            menuItem.state = DefaultAppPrompt.isDefault(for: GlassineDocument.markdownType) ? .on : .off
+        case #selector(offerDefaultApp(_:)):
+            menuItem.state = DefaultAppPrompt.isDefaultForAll ? .on : .off
         default:
             break
         }
