@@ -376,6 +376,47 @@ extension MacAppTests {
             #expect(pages.allSatisfy { $0.bounds(for: .artBox) == presentation })
         }
 
+        /// A one-page PDF unlike the fixture, for replacing it on disk.
+        private static func otherPDFData() throws -> Data {
+            let data = NSMutableData()
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let consumer = try #require(CGDataConsumer(data: data))
+            let context = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+            context.beginPDFPage(nil)
+            context.setFillColor(CGColor(gray: 0.5, alpha: 1))
+            context.fill(box.insetBy(dx: 72, dy: 72))
+            context.endPDFPage()
+            context.closePDF()
+            return data as Data
+        }
+
+        @Test("Clean export returns the displayed revision when the file changes behind it")
+        func cleanExportIgnoresFileChanges() throws {
+            let (document, folder) = try fixture()
+            defer { document.close(); try? FileManager.default.removeItem(at: folder) }
+            let url = try #require(document.fileURL)
+            let source = try Data(contentsOf: url)
+            func export() throws -> Data {
+                var exported: Swift.Result<Data, Error>?
+                document.pdfDataForExport { exported = $0 }
+                return try #require(exported).get()
+            }
+
+            // Caught half-written.
+            try source.prefix(source.count / 2).write(to: url, options: .atomic)
+            #expect(try export() == source)
+
+            // Replaced by another program with a different, valid PDF.
+            let other = try Self.otherPDFData()
+            #expect(PDFDocument(data: other) != nil)
+            try other.write(to: url, options: .atomic)
+            #expect(try export() == source)
+
+            // Gone altogether.
+            try FileManager.default.removeItem(at: url)
+            #expect(try export() == source)
+        }
+
         @Test("Save and edited export retain highlights while excluding trimming and temporary find ink")
         func editedOutput() async throws {
             let (document, folder) = try fixture()
@@ -424,6 +465,11 @@ extension MacAppTests {
             #expect(error == nil)
             #expect(!document.isDocumentEdited)
             try assertOutput(Data(contentsOf: url), matches: baseline)
+            // Clean again, but the bytes first read are no longer the document:
+            // export must carry the saved highlights, not the original source.
+            var exportedAfterSave: Swift.Result<Data, Error>?
+            document.pdfDataForExport { exportedAfterSave = $0 }
+            try assertOutput(try #require(exportedAfterSave).get(), matches: baseline)
             #expect(pages.allSatisfy { $0.bounds(for: .artBox) == presentation && $0.findHighlights.count == 1 })
         }
 

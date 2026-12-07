@@ -141,8 +141,9 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
         remove.isEnabled = !selectedHighlights.isEmpty && selectedHighlights.allSatisfy { document?.canEdit($0.annotation) == true }
         noteButton.isEnabled = selectedHighlight.map { editable || !$0.note.isEmpty } ?? false
         noteButton.toolTip = editable ? "Add or edit a note" : "View the note"
-        copyButton.isEnabled = !selectedHighlights.isEmpty
-        exportButton.isEnabled = !highlights.isEmpty
+        let canCopy = document?.canCopyText == true
+        copyButton.isEnabled = !selectedHighlights.isEmpty && canCopy
+        exportButton.isEnabled = !highlights.isEmpty && canCopy
     }
 
     @objc func deleteHighlight(_ sender: Any?) {
@@ -183,7 +184,7 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
     }
 
     func copySelectedHighlights(to pasteboard: NSPasteboard) {
-        guard let document, !selectedHighlights.isEmpty else { return }
+        guard let document, document.canCopyText, !selectedHighlights.isEmpty else { return }
         pasteboard.clearContents()
         pasteboard.setString(document.highlightsMarkdown(selectedHighlights), forType: .string)
     }
@@ -196,8 +197,10 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
         switch menuItem.action {
         case #selector(editSelectedNote(_:)):
             return selectedHighlight.map { document?.canEdit($0.annotation) == true || !$0.note.isEmpty } ?? false
-        case #selector(copyHighlightsAsMarkdown(_:)): return !selectedHighlights.isEmpty
-        case #selector(exportHighlights(_:)): return !highlights.isEmpty
+        case #selector(copyHighlightsAsMarkdown(_:)):
+            return !selectedHighlights.isEmpty && document?.canCopyText == true
+        case #selector(exportHighlights(_:)):
+            return !highlights.isEmpty && document?.canCopyText == true
         default: return true
         }
     }

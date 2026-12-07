@@ -158,8 +158,10 @@ images or scripts.
 
 ## Build
 
-Requires Xcode (or the command-line tools with a Swift 5.9+ toolchain) on
-macOS 14 or later, Apple Silicon only (the build is arm64; a universal binary would need `lipo` in `build.sh`).
+Building requires Xcode 27 or later: the macOS 27 SDK, because the source uses
+AppKit API first declared there, behind availability checks. Apple Silicon only
+(the build is arm64; a universal binary would need `lipo` in `build.sh`). The
+built app runs on macOS 14 or later.
 
 ```sh
 ./build.sh          # builds build/Glassine.app

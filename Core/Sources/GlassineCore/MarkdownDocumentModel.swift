@@ -32,7 +32,7 @@ public protocol MarkdownTypesetter: AnyObject {
 
 /// Everything a Markdown document carries besides its rendered pages: the
 /// `<body>` half of the HTML, the headings that become the PDF's outline, the
-/// word count, and the hash of the bytes it all came from.
+/// word count, and a hash of the bytes and the HTML they converted to.
 ///
 /// A value, and `Sendable`, because it is produced off the main thread -- by a
 /// concurrent `read(from:)` and by the reload path -- and then handed to the
@@ -41,9 +41,11 @@ public struct MarkdownContent: Sendable {
     public var html: String
     public var headings: [MarkdownHeading]
     public var stats: MarkdownStats
-    /// Hash of the bytes behind this content. A reload whose bytes hash the
-    /// same is dropped: an editor's flurry of writes, or a save that rewrote
-    /// identical text, should not re-typeset the document.
+    /// Hash of the source bytes and the converted HTML. A reload that hashes
+    /// the same is dropped: an editor's flurry of writes, or a save that
+    /// rewrote identical text, should not re-typeset the document. The HTML
+    /// carries the embedded local images, so a moved file or a changed figure
+    /// is not mistaken for an identical save.
     public var hash: Int
 
     public init(html: String, headings: [MarkdownHeading], stats: MarkdownStats, hash: Int) {
@@ -56,7 +58,7 @@ public struct MarkdownContent: Sendable {
 
 /// The Markdown half of a document, minus the platform's document shell:
 /// decoding the file, converting it, noticing when a reload actually changed
-/// the bytes, and giving the rendered PDF its outline.
+/// what would be typeset, and giving the rendered PDF its outline.
 ///
 /// The Mac's `GlassineDocument` keeps the `NSDocument` shell, the file watcher,
 /// the export panel and the render calls, and asks these for the content.
@@ -69,10 +71,13 @@ public enum MarkdownDocumentModel {
         let converted = MarkdownHTML.body(
             fromMarkdown: try MarkdownHTML.decode(data, url: url),
             baseDirectory: url.deletingLastPathComponent())
+        var hasher = Hasher()
+        hasher.combine(data)
+        hasher.combine(converted.html)
         return MarkdownContent(html: converted.html,
                                headings: converted.headings,
                                stats: converted.stats,
-                               hash: data.hashValue)
+                               hash: hasher.finalize())
     }
 
     /// Re-read and re-convert off the main thread, then hand the result to

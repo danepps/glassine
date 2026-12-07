@@ -88,6 +88,32 @@ struct MarkdownHTMLTests {
         #expect(converted.html.contains("https://example.com/x.png"))
     }
 
+    @Test("Identical Markdown beside a different local image hashes differently")
+    func contentHashCoversLocalImages() throws {
+        // Two valid 1×1 PNGs, one red and one blue.
+        let red = try #require(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"))
+        let blue = try #require(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"))
+        let markdown = Data("![Chart](chart.png)\n".utf8)
+        let first = TempDirectory()
+        let second = TempDirectory()
+        first.write(red, to: "chart.png")
+        second.write(blue, to: "chart.png")
+        let firstMemo = first.write(markdown, to: "memo.md")
+        let secondMemo = second.write(markdown, to: "memo.md")
+
+        let a = try MarkdownDocumentModel.content(of: markdown, url: firstMemo)
+        let b = try MarkdownDocumentModel.content(of: markdown, url: secondMemo)
+        #expect(a.html.contains("data:image/png;base64,"))
+        #expect(a.html != b.html)
+        // Same source bytes, different figure: a reload must not be dropped.
+        #expect(a.hash != b.hash)
+
+        let again = try MarkdownDocumentModel.content(of: markdown, url: firstMemo)
+        #expect(again.hash == a.hash)
+    }
+
     @Test("An image over the 8 MB cap is left as a plain reference")
     func imageSizeCap() {
         let root = TempDirectory()

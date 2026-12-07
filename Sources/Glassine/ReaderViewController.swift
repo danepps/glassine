@@ -38,7 +38,7 @@ final class ReaderPDFView: PDFView {
     @objc func copyClickedHighlightAsMarkdown(_ sender: NSMenuItem) {
         guard let annotation = sender.representedObject as? PDFAnnotation,
               let page = annotation.page, page.document === document,
-              let owner = highlightDocument, document === owner.pdf else { return }
+              let owner = highlightDocument, document === owner.pdf, owner.canCopyText else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(owner.highlightsMarkdown([SavedHighlight(page: page, annotation: annotation)]), forType: .string)
     }
@@ -455,7 +455,10 @@ final class ReaderPDFView: PDFView {
     override func copy(_ sender: Any?) {
         // Nothing but a page image (U+FFFC) selected: PDFKit's copy, as before
         // there was text to clean. With text alongside, the cleanup drops it.
-        guard let selection = currentSelection,
+        // A PDF that forbids copying also goes to PDFKit, which applies its
+        // own rule; this path writes the text itself and would bypass it.
+        guard document?.isLocked == false, document?.allowsCopying == true,
+              let selection = currentSelection,
               let raw = selection.string, !raw.isEmpty,
               !PageTextMap.isGraphicOnly(raw) else {
             super.copy(sender)
@@ -562,7 +565,9 @@ extension ReaderPDFView: NSMenuItemValidation {
             menuItem.action == #selector(copyClickedHighlightAsMarkdown(_:)) {
             guard let annotation = menuItem.representedObject as? PDFAnnotation,
                   annotation.page?.document === document, document === highlightDocument?.pdf else { return false }
-            if menuItem.action == #selector(copyClickedHighlightAsMarkdown(_:)) { return true }
+            if menuItem.action == #selector(copyClickedHighlightAsMarkdown(_:)) {
+                return highlightDocument?.canCopyText == true
+            }
             return onEditHighlightNote != nil &&
                 (highlightDocument?.canEdit(annotation) == true || annotation.contents?.isEmpty == false)
         }

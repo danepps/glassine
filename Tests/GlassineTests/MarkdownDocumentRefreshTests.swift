@@ -119,6 +119,59 @@ extension MacAppTests {
             }
         }
 
+        /// A text selection drag can outlast the hold limit; swapping then is
+        /// the same crash as swapping at once.
+        @Test("A press still held past the limit keeps the old document; it installs once after release")
+        func replacementHeldPastLimitWhileButtonDown() async throws {
+            try await withDocument { document, url, typesetter in
+                let controller = try #require(document.windowControllers.first as? ReaderWindowController)
+                let split = try #require(controller.window?.contentViewController?.children.first as? NSSplitViewController)
+                let reader = try #require(split.splitViewItems.last?.viewController as? ReaderViewController)
+                let original = try #require(reader.pdfView.document)
+                var pressing = true
+                controller.replacementHoldLimit = 0.2
+                controller.isPressInProgress = { pressing }
+                controller.isPhysicalPressActive = { pressing }
+
+                try save(updatedText, to: url, document: document)
+                try await waitForRequests(2, in: typesetter)
+                let replacement = typesetter.succeed(1)
+                try await Task.sleep(for: .milliseconds(700))
+                #expect(reader.pdfView.document === original, "swapped while the button was down")
+                #expect(controller.isHoldingReplacement)
+
+                pressing = false
+                let deadline = Date().addingTimeInterval(5)
+                while reader.pdfView.document !== replacement && Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(reader.pdfView.document === replacement)
+                #expect(!controller.isHoldingReplacement)
+            }
+        }
+
+        @Test("A recognizer stuck past the limit with no button down does not hold the view forever")
+        func stuckRecognizerReleasedAfterLimit() async throws {
+            try await withDocument { document, url, typesetter in
+                let controller = try #require(document.windowControllers.first as? ReaderWindowController)
+                let split = try #require(controller.window?.contentViewController?.children.first as? NSSplitViewController)
+                let reader = try #require(split.splitViewItems.last?.viewController as? ReaderViewController)
+                controller.replacementHoldLimit = 0.2
+                controller.isPressInProgress = { true }
+                controller.isPhysicalPressActive = { false }
+
+                try save(updatedText, to: url, document: document)
+                try await waitForRequests(2, in: typesetter)
+                let replacement = typesetter.succeed(1)
+                let deadline = Date().addingTimeInterval(5)
+                while reader.pdfView.document !== replacement && Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(reader.pdfView.document === replacement)
+                #expect(!controller.isHoldingReplacement)
+            }
+        }
+
         @Test("With no press, a render is installed at once")
         func replacementInstalledWithoutPress() async throws {
             try await withDocument { document, url, typesetter in
