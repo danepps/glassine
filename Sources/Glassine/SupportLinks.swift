@@ -9,7 +9,7 @@ import Foundation
 /// have to ask for.
 enum SupportLinks {
 
-    static let website = URL(string: "https://www.danepps.com/glassine")!
+    static let website = URL(string: "https://glassineapp.com/")!
 
     private static let newIssue = "https://github.com/danepps/glassine/issues/new"
 
