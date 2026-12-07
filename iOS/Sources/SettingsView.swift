@@ -88,6 +88,12 @@ struct SettingsView: View {
                     Text("Drop a .css file into Files ▸ On My iPad ▸ Glassine ▸ Styles "
                          + "and it appears here as a style.")
                 }
+
+                Section {
+                    NavigationLink("Acknowledgments") { AcknowledgmentsView() }
+                        .accessibilityIdentifier("acknowledgmentsLink")
+                        .accessibilityHint("The licenses of the open-source software Glassine includes")
+                }
             }
             .onAppear { styles = MarkdownStyle.builtIns + MarkdownStyle.customStyles() }
             .navigationTitle("Settings")
@@ -131,5 +137,31 @@ struct SettingsView: View {
 
     private var layout: Binding<MarkdownLayout> {
         Binding(get: { prefs.markdownLayout }, set: { prefs.setMarkdownLayout($0) })
+    }
+}
+
+/// The licenses of the open-source components Glassine is built with, from
+/// Support/Acknowledgments.txt (shared with the Mac app). The file is
+/// hard-wrapped plain text, so it is shown as is, in a small monospaced face
+/// that keeps most of its lines whole on iPad (an iPhone rewraps them).
+struct AcknowledgmentsView: View {
+
+    private let text: String = {
+        guard let url = Bundle.main.url(forResource: "Acknowledgments", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8)
+        else { return "The acknowledgments file is missing from this build." }
+        return text
+    }()
+
+    var body: some View {
+        ScrollView {
+            Text(text)
+                .font(.system(.caption2, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+        }
+        .navigationTitle("Acknowledgments")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

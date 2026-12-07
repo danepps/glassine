@@ -73,6 +73,9 @@ done
 if [[ -f "$ROOT/Support/Assets.car" ]]; then
   cp "$ROOT/Support/Assets.car" "$APP/Contents/Resources/Assets.car"
 fi
+# The licenses of the bundled open-source components (Sparkle, Swift Markdown,
+# swift-cmark), shown by Help ▸ Acknowledgments and pointed to by the About panel.
+cp "$ROOT/Support/Acknowledgments.txt" "$APP/Contents/Resources/Acknowledgments.txt"
 
 # Finder discovers the preview extension inside the installed app. Its version
 # must track the host so Sparkle replacements update both bundles together.

@@ -11,7 +11,7 @@ enum MainMenu {
     static func build(appDelegate: AppDelegate) -> NSMenu {
         let main = NSMenu()
 
-        main.addItem(submenu(appMenu(updater: appDelegate.updaterController)))
+        main.addItem(submenu(appMenu(appDelegate: appDelegate)))
         main.addItem(submenu(fileMenu(appDelegate: appDelegate)))
         main.addItem(submenu(editMenu()))
         main.addItem(submenu(viewMenu(appDelegate: appDelegate)))
@@ -23,6 +23,8 @@ enum MainMenu {
         NSApp.windowsMenu = windows
 
         let help = NSMenu(title: "Help")
+        add(help, "Acknowledgments", #selector(AppDelegate.showAcknowledgments(_:)),
+            target: appDelegate)
         main.addItem(submenu(help))
         NSApp.helpMenu = help
 
@@ -60,9 +62,10 @@ enum MainMenu {
 
     // MARK: Menus
 
-    private static func appMenu(updater: SPUStandardUpdaterController) -> NSMenu {
+    private static func appMenu(appDelegate: AppDelegate) -> NSMenu {
+        let updater = appDelegate.updaterController
         let menu = NSMenu(title: "Glassine")
-        add(menu, "About Glassine", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        add(menu, "About Glassine", #selector(AppDelegate.showAboutPanel(_:)), target: appDelegate)
         menu.addItem(.separator())
         // Explicit target: Sparkle's controller is not in the responder chain.
         add(menu, "Check for Updates…",

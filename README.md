@@ -233,6 +233,7 @@ checked in.
 Package.swift                 Swift Package for the Mac app (depends on Core/)
 Support/Info.plist            bundle metadata, PDF and Markdown document types
 Support/QuickLook/            preview extension metadata and sandbox entitlements
+Support/Acknowledgments.txt   licenses of Sparkle, Swift Markdown and swift-cmark, bundled in both apps
 Sources/GlassineQuickLook/    Markdown Quick Look provider, embedded by build.sh
 Support/Glassine.icon, .icns, Assets.car   app icon sources and compiled variants
 build.sh                      assembles build/Glassine.app
@@ -338,4 +339,8 @@ updated in place.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The licenses of the bundled open-source components
+(Sparkle, Swift Markdown and swift-cmark) are in
+[Support/Acknowledgments.txt](Support/Acknowledgments.txt), which ships inside
+both apps: Help ▸ Acknowledgments on the Mac, Settings ▸ Acknowledgments on
+iPad and iPhone.
