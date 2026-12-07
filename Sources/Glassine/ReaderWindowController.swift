@@ -1205,6 +1205,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         heldReplacementTimer?.invalidate()
         heldReplacementTimer = nil
         heldReplacement = nil
+        documentsOutlivingPress.removeAll()
         findController.stop()
         position.saveOnClose()
         // A document swapped in by a reload may still have PDFKit layout timers
@@ -1250,9 +1251,18 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let stats = glassineDocument.markdownStats {
             window?.subtitle = "\(stats.words.formatted(.number)) words"
         }
+        let outgoing = pdfView.document
         installDocument(replacement,
                         target: position.targetForInstall(initial: initial),
                         anchor: anchor)
+        // A forced swap keeps the outgoing document alive until an install
+        // with no press, so a reference the selection manager still holds
+        // cannot dangle.
+        if isPressInProgress(), let outgoing, outgoing !== replacement {
+            documentsOutlivingPress.append(outgoing)
+        } else {
+            documentsOutlivingPress.removeAll()
+        }
     }
 
     // MARK: Holding a replacement while a press is in progress
@@ -1268,11 +1278,16 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// saved by another program while Dan was selecting in it).
     private var heldReplacement: (initial: Bool, anchor: ReadingAnchor?)?
     private var heldReplacementTimer: Timer?
+    /// Documents swapped out while a press was still reported, kept until an
+    /// install happens with no press in progress.
+    private var documentsOutlivingPress: [PDFDocument] = []
 
-    /// How long a replacement waits at most. A press never lasts this long in
-    /// practice; the limit only keeps a recognizer stuck in a began state from
-    /// freezing the view on an old revision forever.
-    static let replacementHoldLimit: TimeInterval = 10
+    /// How long a replacement waits on the recognizers' word alone. Past this
+    /// limit the hold continues only while a mouse button is physically down;
+    /// the limit exists so a gesture recognizer stuck in a began state cannot
+    /// freeze the view on an old revision forever. A variable so tests can
+    /// shorten it.
+    var replacementHoldLimit: TimeInterval = 10
 
     /// True while a click, drag or touch that began on the reader view is
     /// still going. A seam for tests, which cannot hold a real mouse button.
@@ -1291,18 +1306,48 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         return view.bounds.contains(point)
     }
 
+    /// Whether any mouse button is physically down: the hardware's own answer,
+    /// independent of recognizer state. A seam for tests.
+    lazy var isPhysicalPressActive: () -> Bool = { NSEvent.pressedMouseButtons != 0 }
+
     private func holdReplacement(initial: Bool, anchor: ReadingAnchor?) {
         heldReplacement = (initial, anchor)
-        let deadline = Date().addingTimeInterval(Self.replacementHoldLimit)
+        let deadline = Date().addingTimeInterval(replacementHoldLimit)
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.isPressInProgress(), Date() < deadline { return }
-                self.releaseHeldReplacement()
+                if !self.isPressInProgress() {
+                    self.releaseHeldReplacement()
+                } else if Date() < deadline {
+                    return
+                } else if self.isPhysicalPressActive() {
+                    // A real press, however long: swapping now is the crash.
+                    return
+                } else {
+                    // A press reported with no button down: a stuck recognizer,
+                    // or an input PDFKit tracks without a mouse button.
+                    self.cancelActiveRecognizers()
+                    self.releaseHeldReplacement()
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         heldReplacementTimer = timer
+    }
+
+    /// Cancel every recognizer on the reader view that reports a press in
+    /// progress; disabling a recognizer cancels it. Done while the old document
+    /// is still installed, so whatever the cancellation touches is still alive.
+    private func cancelActiveRecognizers() {
+        func cancel(in view: NSView) {
+            for recognizer in view.gestureRecognizers
+            where recognizer.state == .began || recognizer.state == .changed {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+            view.subviews.forEach(cancel(in:))
+        }
+        cancel(in: pdfView)
     }
 
     private func releaseHeldReplacement() {

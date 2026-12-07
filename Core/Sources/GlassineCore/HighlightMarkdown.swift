@@ -1,7 +1,7 @@
 import Foundation
 
 /// An immutable export snapshot; the formatter never touches a live PDF.
-public struct HighlightExcerpt: Sendable {
+public struct HighlightExcerpt: Sendable, Equatable, Hashable {
     public let text: String
     public let note: String
     public let pageIndex: Int
@@ -25,10 +25,14 @@ public struct HighlightExcerpt: Sendable {
 public enum HighlightMarkdown {
     /// Excerpts must already be in page order and the desired order within each
     /// page. Adjacent excerpts from the same page share a heading.
+    ///
+    /// Only the file name of `sourceURL` is used. The path is left out, and
+    /// page references are not links, because this text is meant to be pasted
+    /// and shared, and the path would show the sender's folder names.
     public static func render(_ excerpts: [HighlightExcerpt], title: String, sourceURL: URL?) -> String {
         var lines = ["# Highlights — \(escape(title))", ""]
         if let sourceURL {
-            lines += ["Source: [\(escape(sourceURL.lastPathComponent))](<\(sourceURL.absoluteString)>)", ""]
+            lines += ["Source: \(escape(sourceURL.lastPathComponent))", ""]
         }
         let notes = excerpts.filter { !$0.note.isEmpty }.count
         lines += ["\(excerpts.count) \(excerpts.count == 1 ? "highlight" : "highlights"), \(notes) \(notes == 1 ? "note" : "notes").", ""]
@@ -41,12 +45,7 @@ public enum HighlightMarkdown {
             if excerpt.text.isEmpty { lines += ["*No extractable text.*", ""] }
             else { lines += escape(excerpt.text).components(separatedBy: "\n").map { "> \($0)" } + [""] }
             if !excerpt.note.isEmpty { lines += ["**Note:** \(escape(excerpt.note))", ""] }
-            var reference = escape(excerpt.pageReference)
-            if let sourceURL, var components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: true) {
-                components.fragment = "page=\(excerpt.pageIndex + 1)"
-                if let url = components.url { reference = "[\(reference)](<\(url.absoluteString)>)" }
-            }
-            lines += ["\(escape(excerpt.color)) · \(reference)", "", "---", ""]
+            lines += ["\(escape(excerpt.color)) · \(escape(excerpt.pageReference))", "", "---", ""]
         }
         return lines.joined(separator: "\n")
     }

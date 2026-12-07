@@ -87,6 +87,12 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     private var pdfSavesInProgress = 0
     private var highlightSaveCompletions: [(Error?) -> Void] = []
     private var pdfSourceByteCount = 0
+    /// The exact bytes behind the PDF now displayed; nil for Markdown and once
+    /// Glassine's own save has rewritten the file (the file then holds a PDFKit
+    /// serialisation of the in-memory document, which export reproduces).
+    /// PDFDocument(data:) already holds this same Data, so keeping it costs no
+    /// second copy.
+    private var pdfSourceBytes: Data?
     /// The revision last read or saved, independent of the watcher's event
     /// baseline. Capture it ourselves: read(from:) runs before NSDocument has
     /// finished updating fileModificationDate, and a move can adopt a watcher
@@ -164,6 +170,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             }
             document.delegate = self
             pdfSourceByteCount = bytes.count
+            pdfSourceBytes = bytes
             pdfSourceSignature = signature
             pdf = document
             highlightPageCache.removeAll()
@@ -255,6 +262,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             // or let a save to a former location claim the new file's state.
             if error == nil, !isClosed, kind == .pdf, fileURL == url {
                 pdfSourceSignature = PDFSourceSignature(url: url)
+                pdfSourceBytes = nil
                 watcher?.acceptCurrentState()
                 if !isDocumentEdited {
                     pendingHighlightSave?.cancel()
@@ -374,7 +382,8 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     ///
     /// The file on disk wins. Highlights not yet written into it (the save
     /// waits 1.5 s) are dropped rather than saved over the new file, which
-    /// would silently put the old pages back.
+    /// would silently put the old pages back. The dropped ones are offered
+    /// back as Markdown, so the reader can paste them somewhere safe.
     @MainActor
     private func reloadPDFFromDisk(onlyIfChanged: Bool = false) {
         guard !isClosed, kind == .pdf, let url = fileURL, let type = fileType else { return }
@@ -386,11 +395,51 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             // an inode, and comparing them never reads or hashes the PDF bytes.
             if onlyIfChanged, let current = PDFSourceSignature(url: url),
                current == pdfSourceSignature { return }
+            // Excerpts are value snapshots; the old pages are gone after revert.
+            let pending: [HighlightExcerpt] = isDocumentEdited ? savedHighlights.map(\.excerpt) : []
             try revert(toContentsOf: url, ofType: type)
+            if !pending.isEmpty {
+                // read(from:) cleared the page cache, so this is the new file.
+                let surviving = Set(savedHighlights.map(\.excerpt))
+                let lost = pending.filter { !surviving.contains($0) }
+                if !lost.isEmpty {
+                    let markdown = HighlightMarkdown.render(lost,
+                        title: url.deletingPathExtension().lastPathComponent, sourceURL: url)
+                    offerLostHighlights(markdown: markdown, count: lost.count)
+                }
+            }
         } catch {
             // Usually a file caught half-written; the writer's next event brings
             // another try. Until then the last good PDF stays on screen.
             NSLog("Glassine: could not reload \(url.lastPathComponent): \(error)")
+        }
+    }
+
+    /// Tests set this to observe what an outside rewrite dropped; nil in the app.
+    var lostHighlightsHandler: ((_ markdown: String, _ count: Int) -> Void)?
+
+    /// Tell the reader that highlights they had just made are not in the
+    /// rewritten file, and let them copy them before they are gone.
+    @MainActor
+    private func offerLostHighlights(markdown: String, count: Int) {
+        if let lostHighlightsHandler {
+            lostHighlightsHandler(markdown, count)
+            return
+        }
+        guard let window = windowControllers.first?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "“\(displayName ?? fileURL?.lastPathComponent ?? "This PDF")” was changed by another program."
+        alert.informativeText = count == 1
+            ? "A highlight or note you had just made was not yet saved and is not in the new version."
+            : "\(count) highlights or notes you had just made were not yet saved and are not in the new version."
+        alert.addButton(withTitle: "Copy as Markdown")
+        alert.addButton(withTitle: "Discard")
+        alert.beginSheetModal(for: window) { response in
+            // No canCopyText gate: these are the reader's own highlights, and
+            // only editable, unencrypted PDFs can have them.
+            guard response == .alertFirstButtonReturn else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(markdown, forType: .string)
         }
     }
 
@@ -570,7 +619,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     }
 
     @objc func exportHighlightsAsMarkdown(_ sender: Any?) {
-        guard kind == .pdf, !savedHighlights.isEmpty,
+        guard kind == .pdf, !savedHighlights.isEmpty, canCopyText,
               let window = windowControllers.first?.window else { return }
         // Snapshot before the panel opens, so an external revert or later edit
         // cannot mix page identities in an export already underway.
@@ -655,8 +704,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         // the glassine-outline:// link annotations and none of the bookmarks.
         // Copying the original bytes keeps a PDF export byte-identical;
         // dataRepresentation() re-serialises and is only the fallback.
-        if kind == .pdf, !isDocumentEdited, let url = fileURL, let data = try? Data(contentsOf: url) {
-            completion(.success(data))
+        // Export never re-reads the path: a rewrite Glassine has not yet
+        // reloaded (or a half-written file) would otherwise be exported in
+        // place of what is on screen.
+        if kind == .pdf, !isDocumentEdited, let bytes = pdfSourceBytes {
+            completion(.success(bytes))
             return
         }
         paginatedDocumentForOutput { result in
@@ -680,6 +732,12 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         return !pdf.isLocked && pdf.allowsPrinting && pdf.pageCount > 0
     }
 
+    /// The PDF's own copy permission, for paths that write extracted text themselves.
+    var canCopyText: Bool {
+        guard let pdf else { return false }
+        return !pdf.isLocked && pdf.allowsCopying
+    }
+
     /// A detached print source keeps transient display bounds and find ink out
     /// of PDFKit's print workers. Copying also retains the current unlocked
     /// permission state; reopening serialized encrypted bytes would relock it.
@@ -697,7 +755,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(exportAsPDF(_:)) { return pdf != nil }
-        if item.action == #selector(exportHighlightsAsMarkdown(_:)) { return hasHighlights }
+        if item.action == #selector(exportHighlightsAsMarkdown(_:)) { return hasHighlights && canCopyText }
         if item.action == #selector(save(_:)) || item.action == #selector(saveAs(_:)) {
             return canEditHighlights
         }

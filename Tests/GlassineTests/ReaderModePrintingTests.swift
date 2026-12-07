@@ -114,6 +114,22 @@ extension MacAppTests {
             #expect(!document.isDocumentEdited)
         }
 
+        @Test("Copying extracted text follows the PDF's copy permission")
+        func copyPermission() throws {
+            let (plain, plainFolder) = try fixture()
+            defer { plain.close(); try? FileManager.default.removeItem(at: plainFolder) }
+            #expect(plain.canCopyText)
+
+            let (restricted, folder) = try fixture(permissions: .allowsHighQualityPrinting)
+            defer { restricted.close(); try? FileManager.default.removeItem(at: folder) }
+            let source = try #require(restricted.pdf)
+            #expect(source.isLocked)
+            #expect(!restricted.canCopyText)
+            try #require(source.unlock(withPassword: "reader"))
+            #expect(source.allowsPrinting && !source.allowsCopying)
+            #expect(!restricted.canCopyText)
+        }
+
         @Test("Locked documents and users without printing permission cannot produce a print snapshot")
         func deniedAndLocked() throws {
             let (document, folder) = try fixture(permissions: .allowsContentCopying)
