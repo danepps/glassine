@@ -23,6 +23,11 @@ enum MainMenu {
         NSApp.windowsMenu = windows
 
         let help = NSMenu(title: "Help")
+        add(help, "Glassine Website", #selector(AppDelegate.openWebsite(_:)),
+            target: appDelegate)
+        add(help, "Report a Problem…", #selector(AppDelegate.reportProblem(_:)),
+            target: appDelegate)
+        help.addItem(.separator())
         add(help, "Acknowledgments", #selector(AppDelegate.showAcknowledgments(_:)),
             target: appDelegate)
         main.addItem(submenu(help))
