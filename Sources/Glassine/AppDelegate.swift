@@ -221,6 +221,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         Prefs.invertInDarkMode.toggle()
     }
 
+    @objc func toggleKeepImageColors(_ sender: NSMenuItem) {
+        Prefs.keepImageColors.toggle()
+    }
+
     @objc func setDarkPaper(_ sender: NSMenuItem) {
         guard let paper = DarkPaper(rawValue: sender.tag) else { return }
         Prefs.darkPaper = paper
@@ -330,6 +334,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             menuItem.state = (menuItem.tag == Prefs.appearance.rawValue) ? .on : .off
         case #selector(toggleInvertInDarkMode(_:)):
             menuItem.state = Prefs.invertInDarkMode ? .on : .off
+        case #selector(toggleKeepImageColors(_:)):
+            // Photographs only need keeping while there is an inversion to keep
+            // them out of.
+            menuItem.state = Prefs.keepImageColors ? .on : .off
+            return isInvertingNow
         case #selector(setDarkPaper(_:)):
             menuItem.state = (menuItem.tag == Prefs.darkPaper.rawValue) ? .on : .off
             return isInvertingNow

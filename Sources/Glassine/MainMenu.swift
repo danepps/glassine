@@ -201,6 +201,8 @@ enum MainMenu {
         menu.addItem(.separator())
         add(menu, "Invert Page Colors in Dark Mode",
             #selector(AppDelegate.toggleInvertInDarkMode(_:)), target: appDelegate)
+        add(menu, "Keep Image Colors",
+            #selector(AppDelegate.toggleKeepImageColors(_:)), target: appDelegate)
         let paperMenu = NSMenu(title: "Dark Paper")
         for paper in [DarkPaper.black, .charcoal, .gray] {
             add(paperMenu, paper.title, #selector(AppDelegate.setDarkPaper(_:)),

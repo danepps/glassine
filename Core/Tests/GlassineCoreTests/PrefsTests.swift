@@ -30,6 +30,7 @@ struct PrefsTests {
         withIsolatedDefaults {
             // Defaults first: an empty domain must read as the shipped defaults.
             #expect(Prefs.invertInDarkMode == true)
+            #expect(Prefs.keepImageColors == true)
             #expect(Prefs.darkPaper == .black)
             #expect(Prefs.appearance == .system)
             #expect(Prefs.sidebarMode == .thumbnails)
@@ -43,6 +44,10 @@ struct PrefsTests {
 
             Prefs.invertInDarkMode = false
             #expect(Prefs.invertInDarkMode == false)
+
+            Prefs.keepImageColors = false
+            #expect(Prefs.keepImageColors == false)
+            #expect(Prefs.invertInDarkMode == false, "independent of the invert switch")
 
             Prefs.darkPaper = .gray
             #expect(Prefs.darkPaper == .gray)
