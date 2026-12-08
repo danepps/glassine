@@ -333,6 +333,25 @@ final class ReaderPDFView: PDFView {
         didSet { highlighter.isInverted = isInverted }
     }
 
+    /// The photographs drawn over this view in their own colours, which have
+    /// to follow PDFKit's page layout and every redraw of a page's markup
+    /// (find boxes and highlights both arrive through `annotationsChanged`).
+    weak var imageHoldout: ImageHoldoutOverlay?
+
+    override func layoutDocumentView() {
+        super.layoutDocumentView()
+        imageHoldout?.pageLayoutChanged()
+    }
+
+    override func annotationsChanged(on page: PDFPage) {
+        super.annotationsChanged(on: page)
+        imageHoldout?.annotationsChanged(on: page)
+    }
+
+    override var displayBox: PDFDisplayBox {
+        didSet { imageHoldout?.pageLayoutChanged() }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChange?()
@@ -606,10 +625,11 @@ final class ReaderViewController: NSViewController {
         let invert: Bool
         let paper: DarkPaper
         let brightness: Double
+        let keepImageColors: Bool
 
         static var current: Self {
             Self(mode: Prefs.appearance, invert: Prefs.invertInDarkMode, paper: Prefs.darkPaper,
-                 brightness: Prefs.darkModeBrightness)
+                 brightness: Prefs.darkModeBrightness, keepImageColors: Prefs.keepImageColors)
         }
     }
     private var appliedPreferences: AppearancePreferences?
@@ -768,7 +788,30 @@ final class ReaderViewController: NSViewController {
         if isInverted != invert {
             isInverted = invert
         }
+        updateImageHoldout(active: invert && Prefs.keepImageColors)
         onInversionChanged?(invert)
+    }
+
+    /// Photographs drawn in their own colours above the inverted page; exists
+    /// only while there is an inversion to keep them out of.
+    private var imageHoldout: ImageHoldoutOverlay?
+
+    private func updateImageHoldout(active: Bool) {
+        if active {
+            let overlay = imageHoldout ?? ImageHoldoutOverlay(pdfView: pdfView)
+            if imageHoldout == nil {
+                // Above the page and below the find indicator, and a sibling of
+                // the PDF view rather than a subview, or the filter would invert
+                // it too.
+                view.addSubview(overlay, positioned: .above, relativeTo: pdfView)
+                overlay.pinEdges(to: pdfView)
+                imageHoldout = overlay
+            }
+            overlay.brightness = CGFloat(Prefs.darkModeBrightness)
+        } else if let overlay = imageHoldout {
+            overlay.removeFromSuperview()
+            imageHoldout = nil
+        }
     }
 
     // MARK: Actions
