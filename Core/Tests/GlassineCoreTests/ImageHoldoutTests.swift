@@ -90,6 +90,58 @@ struct ImageHoldoutTests {
         #expect(rects == [CGRect(x: 0, y: 0, width: 50, height: 50)])
     }
 
+    @Test("A rectangular clip cuts the placement down, and Q ends the clip")
+    func clippedImage() {
+        let rects = ImageHoldout.imagePlacements(in: page(content:
+            "q 100 100 50 60 re W n 200 0 0 200 50 50 cm /Im1 Do Q q 30 0 0 30 400 400 cm /Im1 Do Q"))
+        #expect(rects == [CGRect(x: 100, y: 100, width: 50, height: 60),
+                          CGRect(x: 400, y: 400, width: 30, height: 30)])
+    }
+
+    @Test("A non-rectangular clip counts by its bounding box")
+    func curvedClip() {
+        let rects = ImageHoldout.imagePlacements(in: page(content:
+            "q 100 100 m 200 100 l 150 180 l h W* n 300 0 0 300 0 0 cm /Im1 Do Q"))
+        #expect(rects == [CGRect(x: 100, y: 100, width: 100, height: 80)])
+    }
+
+    @Test("An image inside a form is cut to the form's BBox")
+    func formBBox() {
+        let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 30] " +
+                          "/Matrix [1 0 0 1 100 200] /Resources << /XObject << /Pic 4 0 R >> >>",
+                          "q 80 0 0 40 0 0 cm /Pic Do Q")
+        let rects = ImageHoldout.imagePlacements(in: page(content: "/Fm1 Do", xobjects: ["Fm1": form]))
+        #expect(rects == [CGRect(x: 100, y: 200, width: 50, height: 30)])
+    }
+
+    @Test("A form that pops more than it pushes cannot pop its parent's state")
+    func unbalancedForm() {
+        let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 900 900]", "Q Q 5 0 0 5 0 0 cm")
+        // Without the form, the Q would bring back the identity and the image
+        // would land at 300,300, 100 wide.
+        let rects = ImageHoldout.imagePlacements(in: page(
+            content: "q 2 0 0 2 0 0 cm /Fm1 Do Q 100 0 0 100 300 300 cm /Im1 Do",
+            xobjects: ["Fm1": form]))
+        #expect(rects == [CGRect(x: 300, y: 300, width: 100, height: 100)])
+    }
+
+    @Test("A page that paints forms without end is given up, quickly")
+    func formWorkLimit() {
+        // F1 paints F2 ten times, F2 paints F3 ten times, ... F8 paints the
+        // image: 10^7 image placements without a limit.
+        var xobjects: [String: String] = [:]
+        for level in 1...8 {
+            let next = level < 8 ? "/F \(6 + level) 0 R" : "/F 4 0 R"
+            let body = level < 8 ? String(repeating: "/F Do ", count: 10) : "q 50 0 0 50 0 0 cm /F Do Q"
+            xobjects["F\(level)"] = stream("/Type /XObject /Subtype /Form /BBox [0 0 900 900] " +
+                                           "/Resources << /XObject << \(next) >> >>", body)
+        }
+        let started = Date()
+        let rects = ImageHoldout.imagePlacements(in: page(content: "/F1 Do", xobjects: xobjects))
+        #expect(rects.isEmpty)
+        #expect(Date().timeIntervalSince(started) < 5)
+    }
+
     @Test("Image masks, 1-bit images and skewed placements are not candidates")
     func excludedImages() {
         let mask = stream("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true " +
@@ -115,6 +167,16 @@ struct ImageHoldoutTests {
         #expect(rects.count == 1)
         let merged = try! #require(rects.first)
         #expect(abs(merged.minY - 300) < 0.5 && abs(merged.height - 100) < 1 && merged.width == 200)
+    }
+
+    @Test("Two photographs meeting at a corner or overlapping a little stay apart")
+    func cornerPair() {
+        let corner = ImageHoldout.merged([CGRect(x: 0, y: 0, width: 100, height: 100),
+                                          CGRect(x: 100, y: 100, width: 100, height: 100)], tolerance: 1)
+        #expect(corner.count == 2)
+        let staggered = ImageHoldout.merged([CGRect(x: 0, y: 0, width: 100, height: 100),
+                                             CGRect(x: 90, y: 60, width: 100, height: 100)], tolerance: 1)
+        #expect(staggered.count == 2)
     }
 
     @Test("Merging chains through a rectangle found earlier")

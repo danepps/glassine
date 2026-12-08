@@ -30,8 +30,17 @@ public enum ImageHoldout {
         /// Placements this close (points) are one picture cut into strips or
         /// tiles, which many PDF producers do with photographs.
         public static let mergeTolerance: CGFloat = 1
+        /// Two pictures are merged only if their union is at most this many
+        /// times the area they cover: strips of one photograph fill their
+        /// union, two photographs meeting at a corner do not.
+        public static let maximumMergeSlack: CGFloat = 1.1
         /// Form XObjects nested deeper than this are not followed.
         public static let maximumFormDepth = 8
+        /// A page that paints more forms or images than this is given up on
+        /// and stays inverted: a form drawn ten times at each of eight levels
+        /// would otherwise be a hundred million scans on one worker.
+        public static let maximumFormScans = 2_000
+        public static let maximumPlacements = 10_000
 
         /// The classifier looks at the picture shrunk to this many pixels on
         /// its long side, sampled nearest-neighbour so flat colours stay flat:
@@ -74,73 +83,130 @@ public enum ImageHoldout {
 
     /// The filtering and merging half of `candidateRects(in:pageBounds:)`.
     public static func candidateRects(from placements: [CGRect], pageBounds: CGRect) -> [CGRect] {
-        let pageArea = pageBounds.width * pageBounds.height
-        guard pageArea > 0 else { return [] }
+        pictures(from: placements).compactMap {
+            candidate($0, shownIn: pageBounds, pageArea: pageBounds.width * pageBounds.height)
+        }
+    }
+
+    /// The pictures on a page before any box is applied: placements merged
+    /// where they tile one picture, in a stable order. The reader keeps these
+    /// per page and applies `candidate(_:shownIn:pageArea:)` for whichever box
+    /// it is showing, so switching boxes does not renumber the pictures.
+    public static func pictureRects(in page: CGPDFPage) -> [CGRect] {
+        pictures(from: imagePlacements(in: page))
+    }
+
+    private static func pictures(from placements: [CGRect]) -> [CGRect] {
         // Merge first: a photograph sliced into 4 pt strips is one picture,
         // and each strip alone would fail the minimum-side test.
-        return merged(placements, tolerance: Threshold.mergeTolerance)
-            .map { $0.intersection(pageBounds) }
-            .filter { rect in
-                !rect.isNull
-                    && min(rect.width, rect.height) >= Threshold.minimumSide
-                    && rect.width * rect.height <= Threshold.maximumPageFraction * pageArea
-            }
+        merged(placements, tolerance: Threshold.mergeTolerance)
             .sorted { ($0.maxY, -$0.minX) > ($1.maxY, -$1.minX) }
     }
 
+    /// The part of a picture worth keeping inside the displayed box `shown`,
+    /// or nil for an icon, a rule, or a scan covering more than
+    /// `Threshold.maximumPageFraction` of `pageArea`. The area is the crop
+    /// box's, whatever box is shown, so Reader Mode's tighter box does not
+    /// change which pictures count.
+    public static func candidate(_ picture: CGRect, shownIn shown: CGRect, pageArea: CGFloat) -> CGRect? {
+        guard pageArea > 0,
+              picture.width * picture.height <= Threshold.maximumPageFraction * pageArea else { return nil }
+        let rect = picture.intersection(shown)
+        guard !rect.isNull, min(rect.width, rect.height) >= Threshold.minimumSide else { return nil }
+        return rect
+    }
+
     /// Unions rectangles that overlap or come within `tolerance` of each
-    /// other, repeatedly, so a chain of strips becomes one rectangle.
+    /// other, repeatedly, so a chain of strips becomes one rectangle. Two
+    /// rectangles join only when the union is about the area they cover
+    /// (`Threshold.maximumMergeSlack`): otherwise the union would take in
+    /// paper and text, as with two photographs meeting at a corner.
     public static func merged(_ rects: [CGRect], tolerance: CGFloat) -> [CGRect] {
-        var pending = rects.filter { !$0.isNull && !$0.isEmpty }
-        var result: [CGRect] = []
+        struct Piece { var rect: CGRect; var covered: CGFloat }
+        func area(_ rect: CGRect) -> CGFloat { rect.width * rect.height }
+        func joins(_ a: Piece, _ b: Piece) -> Bool {
+            guard a.rect.insetBy(dx: -tolerance, dy: -tolerance).intersects(b.rect) else { return false }
+            return area(a.rect.union(b.rect)) <= Threshold.maximumMergeSlack * (a.covered + b.covered)
+        }
+        var pending = rects.filter { !$0.isNull && !$0.isEmpty }.map { Piece(rect: $0, covered: area($0)) }
+        var result: [Piece] = []
         while var current = pending.popLast() {
             var grew = true
             while grew {
                 grew = false
-                let reach = current.insetBy(dx: -tolerance, dy: -tolerance)
                 pending.removeAll { other in
-                    guard reach.intersects(other) else { return false }
-                    current = current.union(other)
+                    guard joins(current, other) else { return false }
+                    current = Piece(rect: current.rect.union(other.rect), covered: current.covered + other.covered)
                     grew = true
                     return true
                 }
             }
             // A merged rectangle may now reach one already finished.
-            if let index = result.firstIndex(where: {
-                $0.insetBy(dx: -tolerance, dy: -tolerance).intersects(current)
-            }) {
-                pending.append(result.remove(at: index).union(current))
+            if let index = result.firstIndex(where: { joins($0, current) }) {
+                let done = result.remove(at: index)
+                pending.append(Piece(rect: done.rect.union(current.rect), covered: done.covered + current.covered))
             } else {
                 result.append(current)
             }
         }
-        return result
+        return result.map(\.rect)
     }
 
     /// Every image XObject placement on the page, in page space: the unit
-    /// square through the current transformation matrix at each `Do`. Images
-    /// placed with a skew or a rotation other than a multiple of 90 degrees
-    /// are left out, because their bounding box would include paper. Inline
-    /// images (`BI`/`ID`/`EI`) are not seen.
+    /// square through the current transformation matrix at each `Do`, cut
+    /// down to the current clip (rectangular clips exactly, other clip paths
+    /// by their bounding box) and to the enclosing forms' bounding boxes.
+    /// Images placed with a skew or a rotation other than a multiple of 90
+    /// degrees are left out, because their bounding box would include paper.
+    /// Inline images (`BI`/`ID`/`EI`) are not seen. A page over the work
+    /// limits (`Threshold.maximumFormScans`, `maximumPlacements`) gives none.
     public static func imagePlacements(in page: CGPDFPage) -> [CGRect] {
         guard let table = CGPDFOperatorTableCreate() else { return [] }
         defer { CGPDFOperatorTableRelease(table) }
         CGPDFOperatorTableSetCallback(table, "q") { _, info in
             let scan = ScanState.from(info)
-            scan.stack.append(scan.ctm)
+            scan.stack.append(scan.state)
         }
         CGPDFOperatorTableSetCallback(table, "Q") { _, info in
             let scan = ScanState.from(info)
-            if let top = scan.stack.popLast() { scan.ctm = top }
+            if let top = scan.stack.popLast() { scan.state = top }
         }
         CGPDFOperatorTableSetCallback(table, "cm") { scanner, info in
             let scan = ScanState.from(info)
-            var v = [CGPDFReal](repeating: 0, count: 6)
-            for index in (0..<6).reversed() {
-                guard CGPDFScannerPopNumber(scanner, &v[index]) else { return }
+            guard let v = ScanState.numbers(6, from: scanner) else { return }
+            scan.state.ctm = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5])
+                .concatenating(scan.state.ctm)
+        }
+        // Path construction, followed only for its bounding box, which is
+        // what a clip (W, W*) made from it is taken to be.
+        CGPDFOperatorTableSetCallback(table, "re") { scanner, info in
+            guard let v = ScanState.numbers(4, from: scanner) else { return }
+            ScanState.from(info).addToPath(CGRect(x: v[0], y: v[1], width: v[2], height: v[3]))
+        }
+        for (op, count) in [("m", 2), ("l", 2), ("c", 6), ("v", 4), ("y", 4)] {
+            // A C callback cannot capture `count`, so each arity is its own closure.
+            switch count {
+            case 2:
+                CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                    guard let v = ScanState.numbers(2, from: scanner) else { return }
+                    ScanState.from(info).addToPath(points: v)
+                }
+            case 4:
+                CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                    guard let v = ScanState.numbers(4, from: scanner) else { return }
+                    ScanState.from(info).addToPath(points: v)
+                }
+            default:
+                CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                    guard let v = ScanState.numbers(6, from: scanner) else { return }
+                    ScanState.from(info).addToPath(points: v)
+                }
             }
-            scan.ctm = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5])
-                .concatenating(scan.ctm)
+        }
+        CGPDFOperatorTableSetCallback(table, "W") { _, info in ScanState.from(info).clipPending = true }
+        CGPDFOperatorTableSetCallback(table, "W*") { _, info in ScanState.from(info).clipPending = true }
+        for op in ["n", "f", "F", "f*", "S", "s", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, info in ScanState.from(info).endPath() }
         }
         CGPDFOperatorTableSetCallback(table, "Do") { scanner, info in
             ScanState.from(info).paintXObject(scanner)
@@ -149,23 +215,64 @@ public enum ImageHoldout {
         let stream = CGPDFContentStreamCreateWithPage(page)
         state.scan(stream)
         CGPDFContentStreamRelease(stream)
-        return state.rects
+        return state.gaveUp ? [] : state.rects
     }
 
     /// Mutable state shared by the scanner callbacks, which are C function
     /// pointers and so cannot capture anything.
     private final class ScanState {
+        /// The parts of the PDF graphics state that matter here.
+        struct Graphics {
+            var ctm = CGAffineTransform.identity
+            /// Page space; `.infinite` until something clips.
+            var clip = CGRect.infinite
+        }
+
         let table: CGPDFOperatorTableRef
-        var ctm = CGAffineTransform.identity
-        var stack: [CGAffineTransform] = []
+        var state = Graphics()
+        var stack: [Graphics] = []
+        /// Bounding box, in page space, of the path being built.
+        var path = CGRect.null
+        var clipPending = false
         var rects: [CGRect] = []
         /// Form streams being scanned right now, to break reference cycles.
         var activeForms: [CGPDFStreamRef] = []
+        var formScans = 0
+        var gaveUp = false
 
         init(table: CGPDFOperatorTableRef) { self.table = table }
 
         static func from(_ info: UnsafeMutableRawPointer?) -> ScanState {
             Unmanaged<ScanState>.fromOpaque(info!).takeUnretainedValue()
+        }
+
+        /// The operator's `count` numeric operands, in order.
+        static func numbers(_ count: Int, from scanner: CGPDFScannerRef) -> [CGFloat]? {
+            var v = [CGPDFReal](repeating: 0, count: count)
+            for index in (0..<count).reversed() {
+                guard CGPDFScannerPopNumber(scanner, &v[index]) else { return nil }
+            }
+            return v
+        }
+
+        func addToPath(_ rect: CGRect) {
+            path = path.union(rect.applying(state.ctm))
+        }
+
+        /// Curve control points are included: they bound the curve.
+        func addToPath(points v: [CGFloat]) {
+            for index in stride(from: 0, to: v.count, by: 2) {
+                let point = CGPoint(x: v[index], y: v[index + 1]).applying(state.ctm)
+                path = path.union(CGRect(origin: point, size: .zero))
+            }
+        }
+
+        /// A painting operator (or `n`) ends the path; a W or W* before it
+        /// makes the path the new clip.
+        func endPath() {
+            if clipPending { state.clip = state.clip.intersection(path.isNull ? .zero : path) }
+            clipPending = false
+            path = .null
         }
 
         func scan(_ stream: CGPDFContentStreamRef) {
@@ -175,6 +282,7 @@ public enum ImageHoldout {
         }
 
         func paintXObject(_ scanner: CGPDFScannerRef) {
+            guard !gaveUp else { return }
             var name: UnsafePointer<CChar>?
             guard CGPDFScannerPopName(scanner, &name), let name else { return }
             let content = CGPDFScannerGetContentStream(scanner)
@@ -192,11 +300,20 @@ public enum ImageHoldout {
                 if CGPDFDictionaryGetBoolean(dictionary, "ImageMask", &isMask), isMask != 0 { return }
                 var bits: CGPDFInteger = 8
                 if CGPDFDictionaryGetInteger(dictionary, "BitsPerComponent", &bits), bits == 1 { return }
-                guard Self.isAxisAligned(ctm) else { return }
-                rects.append(CGRect(x: 0, y: 0, width: 1, height: 1).applying(ctm).standardized)
+                guard Self.isAxisAligned(state.ctm) else { return }
+                let placed = CGRect(x: 0, y: 0, width: 1, height: 1).applying(state.ctm).standardized
+                    .intersection(state.clip)
+                guard !placed.isNull, !placed.isEmpty else { return }
+                rects.append(placed)
+                if rects.count > Threshold.maximumPlacements { gaveUp = true }
             case "Form":
                 guard activeForms.count < Threshold.maximumFormDepth,
                       !activeForms.contains(stream) else { return }
+                formScans += 1
+                guard formScans <= Threshold.maximumFormScans else {
+                    gaveUp = true
+                    return
+                }
                 var matrix = CGAffineTransform.identity
                 var array: CGPDFArrayRef?
                 if CGPDFDictionaryGetArray(dictionary, "Matrix", &array), let array,
@@ -213,15 +330,28 @@ public enum ImageHoldout {
                     resources = dictionary
                 }
                 guard let resources else { return }
-                let savedCTM = ctm, savedDepth = stack.count
-                ctm = matrix.concatenating(ctm)
+                // A form runs inside an implicit q/Q, so whatever it does to
+                // the state, the stack or the path is undone afterwards, even
+                // when its own q and Q do not balance.
+                let saved = (state, stack, path, clipPending)
+                state.ctm = matrix.concatenating(state.ctm)
+                if CGPDFDictionaryGetArray(dictionary, "BBox", &array), let array,
+                   CGPDFArrayGetCount(array) == 4 {
+                    var v = [CGPDFReal](repeating: 0, count: 4)
+                    for index in 0..<4 { _ = CGPDFArrayGetNumber(array, index, &v[index]) }
+                    let bbox = CGRect(x: min(v[0], v[2]), y: min(v[1], v[3]),
+                                      width: abs(v[2] - v[0]), height: abs(v[3] - v[1]))
+                    state.clip = state.clip.intersection(bbox.applying(state.ctm))
+                }
+                stack = []
+                path = .null
+                clipPending = false
                 activeForms.append(stream)
                 let formContent = CGPDFContentStreamCreateWithStream(stream, resources, content)
                 scan(formContent)
                 CGPDFContentStreamRelease(formContent)
                 activeForms.removeLast()
-                ctm = savedCTM
-                stack.removeLast(max(0, stack.count - savedDepth))
+                (state, stack, path, clipPending) = saved
             default:
                 return
             }
