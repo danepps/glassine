@@ -265,7 +265,7 @@ final class ImageHoldoutOverlay: NSView {
         var livePages = Set<ObjectIdentifier>()
         var liveKeys = Set<ImageKey>()
         var wantsRescale = false
-        let visible = pdfView.visiblePages
+        let visible = pagesOnScreen(box: box)
 
         for page in visible {
             let pageID = ObjectIdentifier(page)
@@ -323,6 +323,23 @@ final class ImageHoldoutOverlay: NSView {
         }
         prepareNeighbours(of: visible, box: box, backing: backing)
         if wantsRescale { scheduleRescale() }
+    }
+
+    /// The pages that intersect the view right now, worked out from the page
+    /// geometry. `PDFView.visiblePages` is not used: right after `go(to:)` it
+    /// was measured returning no pages during the very notifications this
+    /// class follows, and caught up only later.
+    private func pagesOnScreen(box: PDFDisplayBox) -> [PDFPage] {
+        guard let pdfView, let document = pdfView.document, document.pageCount > 0 else { return [] }
+        let shown = pdfView.bounds
+        // The pages under two opposite corners bracket every page in between,
+        // in any display mode; one page either side covers the page gaps.
+        let corners = [NSPoint(x: shown.minX, y: shown.maxY), NSPoint(x: shown.maxX, y: shown.minY)]
+        let indices = corners.compactMap { pdfView.page(for: $0, nearest: true) }.map(document.index(for:))
+        guard let low = indices.min(), let high = indices.max() else { return [] }
+        return (max(0, low - 1)...min(document.pageCount - 1, high + 1))
+            .compactMap { document.page(at: $0) }
+            .filter { pdfView.convert($0.bounds(for: box), from: $0).intersects(shown) }
     }
 
     private func clearLayers() {
