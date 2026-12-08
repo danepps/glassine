@@ -19,8 +19,8 @@ import PDFKit
 /// at most 2 device pixels apart on any frame (see HANDOFF).
 final class ImageHoldoutOverlay: NSView {
 
-    /// Bitmaps kept for reuse, least recently used dropped first.
-    private static let cacheBudget = 128 << 20
+    /// Bitmaps kept for reuse. Settable for the tests.
+    var cacheBudget = 128 << 20
     private static let maximumBitmapSide: CGFloat = 4096
     /// The classifier gets a small rendering; it shrinks it further itself.
     private static let classifierSide: CGFloat = 128
@@ -28,16 +28,15 @@ final class ImageHoldoutOverlay: NSView {
     /// scale. Until then the previous bitmap is stretched, which is invisible
     /// while the zoom is moving and costs nothing.
     private static let settleDelay = 0.25
-    /// The find-match green as it appears on screen after the inversion filter
-    /// (`ReaderPage.matchInk`, measured through the filter: see HANDOFF). The
-    /// overlay is outside the filter, so it paints the result directly.
-    private static let matchScreenColor = CGColor(srgbRed: 0x69 / 255, green: 0xE1 / 255,
-                                                  blue: 0x70 / 255, alpha: 1)
     private static let matchBoxAlpha: CGFloat = 0.35
     private static let currentMatchOutline: CGFloat = 1.5
 
     private weak var pdfView: ReaderPDFView?
+    /// The objects observed for scrolling, kept so a second `observeScrollView`
+    /// can take the earlier registrations off first.
     private weak var scrollView: NSScrollView?
+    private weak var observedClipView: NSClipView?
+    private weak var observedDocumentView: NSView?
 
     /// Dark Mode Brightness. The photograph is laid over black at this
     /// opacity, so it dims the way the page's own content does.
@@ -45,13 +44,20 @@ final class ImageHoldoutOverlay: NSView {
         didSet { if brightness != oldValue { reposition() } }
     }
 
+    /// The find-match colour as the page shows it on screen: `ReaderPage.matchInk`
+    /// put through the page's current filter chain, so a match straddling a
+    /// photograph's edge is one colour at any paper and brightness.
+    var findInk = CGColor(srgbRed: 0x69 / 255, green: 0xE1 / 255, blue: 0x70 / 255, alpha: 1) {
+        didSet { if findInk != oldValue { reposition() } }
+    }
+
     private struct ImageKey: Hashable {
         let page: ObjectIdentifier
         let index: Int
     }
 
-    /// What one page holds: candidate rectangles in page space, and for each
-    /// the classifier's verdict once it has run. Decided once per image.
+    /// What one page holds: its pictures in page space (before any box is
+    /// applied), and for each the classifier's verdict once it has run.
     private final class PageImages {
         let rects: [CGRect]
         var isPhotograph: [Bool?]
@@ -70,16 +76,27 @@ final class ImageHoldoutOverlay: NSView {
         let image: CGImage
         let pixelSize: CGSize
         let rotation: Int
+        /// The part of the picture drawn, in page space: it changes with the box.
+        let rect: CGRect
         let annotationStamp: Int
         var lastUse: Int
         var bytes: Int { image.bytesPerRow * image.height }
     }
 
+    /// A render that produced nothing, not retried until something about it changes.
+    private struct Attempt: Equatable {
+        let pixelSize: CGSize
+        let rotation: Int
+        let rect: CGRect
+    }
+
     /// One held-out picture on screen: a black backing that clips, carrying
-    /// the bitmap (at `brightness` opacity) and any find boxes crossing it.
+    /// the bitmap (at `brightness` opacity), then any text selection and find
+    /// boxes crossing it.
     private final class Holdout {
         let backing = CALayer()
         let image = CALayer()
+        var selectionBoxes: [CALayer] = []
         var findBoxes: [CALayer] = []
 
         init() {
@@ -96,6 +113,10 @@ final class ImageHoldoutOverlay: NSView {
     private var cacheBytes = 0
     private var useClock = 0
     private var rendering: Set<ImageKey> = []
+    private var failed: [ImageKey: Attempt] = [:]
+    /// The pictures the last pass showed or drew ahead. The cache never drops
+    /// these: dropping one would only have it drawn again at once.
+    private var protectedKeys: Set<ImageKey> = []
     /// Bumped whenever the document changes, so work started for the old
     /// pages is dropped when it comes back.
     private var generation = 0
@@ -104,10 +125,26 @@ final class ImageHoldoutOverlay: NSView {
     /// `ReaderContentBounds` uses, which keeps PDFKit itself on the main thread.
     private let worker = DispatchQueue(label: "com.epps.Glassine.image-holdout", qos: .userInitiated)
 
+    /// Clipped to the scroll view's clip view, so nothing covers the scroll bars.
+    private let contentLayer = CALayer()
     /// One clipping layer per visible page, so nothing draws past a page edge.
     private var pageLayers: [ObjectIdentifier: CALayer] = [:]
     private var holdouts: [ImageKey: Holdout] = [:]
     private var settleWork: DispatchWorkItem?
+    private var repositionQueued = false
+    /// The current text selection's line rectangles by page, worked out once
+    /// per selection change; nil when stale.
+    private var selectionLines: [ObjectIdentifier: [CGRect]]?
+
+    #if DEBUG
+    private(set) var debugRepositionCount = 0
+    private(set) var debugRenderCount = 0
+    var debugShownCount: Int { holdouts.count }
+    var debugCacheBytes: Int { cacheBytes }
+    var debugSelectionBoxCount: Int { holdouts.values.reduce(0) { $0 + $1.selectionBoxes.count } }
+    /// Makes every full-size render come back empty, as a failed one would.
+    var debugFailRenders = false
+    #endif
 
     init(pdfView: ReaderPDFView) {
         self.pdfView = pdfView
@@ -115,6 +152,8 @@ final class ImageHoldoutOverlay: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         layerContentsRedrawPolicy = .never
+        contentLayer.masksToBounds = true
+        layer?.addSublayer(contentLayer)
         translatesAutoresizingMaskIntoConstraints = false
         pdfView.imageHoldout = self
     }
@@ -141,6 +180,9 @@ final class ImageHoldoutOverlay: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self)
+        scrollView = nil
+        observedClipView = nil
+        observedDocumentView = nil
         settleWork?.cancel()
         guard window != nil else {
             if superview == nil, pdfView?.imageHoldout === self { pdfView?.imageHoldout = nil }
@@ -167,26 +209,33 @@ final class ImageHoldoutOverlay: NSView {
         }
         center.addObserver(self, selector: #selector(documentChanged(_:)),
                            name: .PDFViewDocumentChanged, object: pdfView)
+        center.addObserver(self, selector: #selector(selectionChanged(_:)),
+                           name: .PDFViewSelectionChanged, object: pdfView)
         // A resting point after a gesture, a new screen or a new backing scale
         // gets one more full pass: a cheap guard against any change PDFKit
         // makes without a notification.
         center.addObserver(self, selector: follow,
                            name: NSWindow.didChangeBackingPropertiesNotification, object: window)
         center.addObserver(self, selector: follow, name: NSWindow.didChangeScreenNotification, object: window)
+        // PDFKit greys the selection when the window stops being key.
+        center.addObserver(self, selector: follow, name: NSWindow.didBecomeKeyNotification, object: window)
+        center.addObserver(self, selector: follow, name: NSWindow.didResignKeyNotification, object: window)
         observeScrollView()
     }
 
     /// PDFView scrolls with a private NSScrollView; its clip view's bounds
-    /// change on every scroll and zoom step, before the frame is drawn.
+    /// change on every scroll and zoom step, before the frame is drawn. Called
+    /// again on every document change, which may or may not bring new views,
+    /// so the earlier registrations always come off first.
     private func observeScrollView() {
         guard let pdfView, let scrollView = Self.scrollView(in: pdfView) else { return }
         let center = NotificationCenter.default
-        if let old = self.scrollView, old !== scrollView {
-            center.removeObserver(self, name: nil, object: old)
-            center.removeObserver(self, name: nil, object: old.contentView)
-            center.removeObserver(self, name: nil, object: old.documentView)
+        for old in [self.scrollView, observedClipView, observedDocumentView] as [NSView?] {
+            if let old { center.removeObserver(self, name: nil, object: old) }
         }
         self.scrollView = scrollView
+        observedClipView = scrollView.contentView
+        observedDocumentView = scrollView.documentView
         let follow = #selector(geometryChanged(_:))
         scrollView.contentView.postsBoundsChangedNotifications = true
         center.addObserver(self, selector: follow, name: NSView.boundsDidChangeNotification,
@@ -214,6 +263,13 @@ final class ImageHoldoutOverlay: NSView {
         reposition()
     }
 
+    @objc private func selectionChanged(_ notification: Notification) {
+        // Synchronous, like scrolling: a drag-selection has to keep up with
+        // PDFKit's own highlight on the rest of the line.
+        selectionLines = nil
+        reposition()
+    }
+
     @objc private func documentChanged(_ notification: Notification) {
         // New page objects: nothing measured or drawn for the old ones applies,
         // and their identifiers may be reused by the new ones.
@@ -223,6 +279,9 @@ final class ImageHoldoutOverlay: NSView {
         bitmaps.removeAll()
         cacheBytes = 0
         rendering.removeAll()
+        failed.removeAll()
+        protectedKeys.removeAll()
+        selectionLines = nil
         pageLayers.values.forEach { $0.removeFromSuperlayer() }
         pageLayers.removeAll()
         holdouts.removeAll()
@@ -236,23 +295,47 @@ final class ImageHoldoutOverlay: NSView {
     }
 
     /// From the PDF view, whenever a page's markup is redrawn: find boxes,
-    /// added or removed highlights, Reader Mode's annotation refresh.
+    /// added or removed highlights, Reader Mode's annotation refresh. These
+    /// come in loops over every affected page (a search touches every page
+    /// with a match), so the stamp is updated at once and the layout pass is
+    /// coalesced into one per run-loop turn, and only for a page on screen.
     func annotationsChanged(on page: PDFPage) {
-        if let images = pageImages[ObjectIdentifier(page)] {
-            // Only a change in the visible markup makes the bitmaps stale; find
-            // boxes are drawn here as layers, not baked in.
-            images.annotationStamp = Self.annotationStamp(of: page)
+        let pageID = ObjectIdentifier(page)
+        guard let images = pageImages[pageID] else { return }
+        // Only a change in the visible markup makes the bitmaps stale; find
+        // boxes are drawn here as layers, not baked in.
+        images.annotationStamp = Self.annotationStamp(of: page)
+        guard pageLayers[pageID] != nil, !repositionQueued else { return }
+        repositionQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.repositionQueued = false
+            self.reposition()
         }
-        reposition()
     }
 
     // MARK: Layout
+
+    /// One picture as the current pass places it.
+    private struct Placement {
+        let key: ImageKey
+        let page: PDFPage
+        /// The part of the picture inside the displayed box, in page space.
+        let rect: CGRect
+        /// Whole device pixels in this view's coordinates.
+        let snapped: CGRect
+        var pixelSize: CGSize
+    }
 
     /// Puts every held-out picture of every visible page where PDFKit is
     /// drawing that page right now. Synchronous by design (see the type).
     /// `rescale` is the settled pass that redraws bitmaps at a new size.
     func reposition(rescale: Bool = false) {
-        guard let pdfView, let window, superview != nil, pdfView.document != nil else {
+        #if DEBUG
+        debugRepositionCount += 1
+        #endif
+        guard let pdfView, let window, superview != nil, pdfView.document != nil,
+              let scrollView else {
             clearLayers()
             return
         }
@@ -260,57 +343,67 @@ final class ImageHoldoutOverlay: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        // The clip view, not the whole scroll view: legacy scroll bars sit
+        // outside it and must stay uncovered.
+        let clipFrame = convert(scrollView.contentView.frame, from: scrollView)
+        contentLayer.frame = clipFrame
         let box = pdfView.displayBox
         let backing = window.backingScaleFactor
+        let visible = pagesOnScreen(box: box)
+        var placements = visible.flatMap { placements(on: $0, box: box, backing: backing) }
+
+        // Never more on screen than the cache holds: past it, every picture is
+        // drawn at a lower resolution rather than one evicting another forever.
+        let fit = Self.fit(placements.map(\.pixelSize), budget: cacheBudget)
+        if fit < 1 {
+            for index in placements.indices { placements[index].pixelSize = Self.scaled(placements[index].pixelSize, fit) }
+        }
+        protectedKeys = Set(placements.map(\.key))
+
         var livePages = Set<ObjectIdentifier>()
         var liveKeys = Set<ImageKey>()
         var wantsRescale = false
-        let visible = pagesOnScreen(box: box)
-
-        for page in visible {
-            let pageID = ObjectIdentifier(page)
-            guard let images = images(on: page), !images.rects.isEmpty else { continue }
-            let pageRect = convert(pdfView.convert(page.bounds(for: box), from: page), from: pdfView)
-            let pageLayer = pageLayers[pageID] ?? makePageLayer(pageID)
-            pageLayer.frame = pageRect
-            livePages.insert(pageID)
+        for placement in placements {
+            let key = placement.key, page = placement.page
+            guard let images = pageImages[key.page] else { continue }
             let rotation = Self.rotation(of: page)
-            let findBoxes = (page as? ReaderPage)?.findHighlights ?? []
-
-            for (index, rect) in images.rects.enumerated() where images.isPhotograph[index] != false {
-                let key = ImageKey(page: pageID, index: index)
-                let viewRect = convert(pdfView.convert(rect, from: page), from: pdfView)
-                // Whole device pixels, grown outward: PDFKit's own edge pixels
-                // blend the inverted image with the paper, and covering them
-                // fully is what keeps a pale hairline from showing round the
-                // photograph. The bitmap is the image alone, stretched by less
-                // than a pixel to fill.
-                let snapped = backingAlignedRect(viewRect, options: .alignAllEdgesOutward)
-                let wanted = Self.pixelSize(for: snapped.size, backing: backing)
-                let current = bitmaps[key].flatMap { $0.rotation == rotation ? $0 : nil }
-                if current == nil || current?.annotationStamp != images.annotationStamp {
-                    render(key, page: page, rect: rect, pixelSize: wanted, box: box)
-                } else if let current, Self.differs(current.pixelSize, wanted) {
-                    if rescale { render(key, page: page, rect: rect, pixelSize: wanted, box: box) }
-                    else { wantsRescale = true }
-                }
-                // Until a bitmap exists the inverted image shows, as it would
-                // with the setting off; a stale one is better than that.
-                guard let current else { continue }
-                useClock += 1
-                bitmaps[key]?.lastUse = useClock
-
-                let holdout = holdouts[key] ?? makeHoldout(key, in: pageLayer)
-                holdout.backing.frame = snapped.offsetBy(dx: -pageRect.minX, dy: -pageRect.minY)
-                holdout.image.frame = holdout.backing.bounds
-                if (holdout.image.contents as AnyObject?) !== current.image {
-                    holdout.image.contents = current.image
-                }
-                holdout.image.opacity = Float(brightness)
-                placeFindBoxes(findBoxes, on: page, imageRect: rect, origin: snapped.origin,
-                               in: holdout, scale: pdfView.scaleFactor)
-                liveKeys.insert(key)
+            var current = bitmaps[key]
+            if let bitmap = current, bitmap.rotation != rotation || bitmap.rect != placement.rect {
+                // Drawn for another orientation or box: wrong content, not just
+                // the wrong size.
+                current = nil
             }
+            if current == nil || current?.annotationStamp != images.annotationStamp {
+                render(key, page: page, rect: placement.rect, pixelSize: placement.pixelSize, box: box)
+            } else if let current, Self.differs(current.pixelSize, placement.pixelSize) {
+                if rescale { render(key, page: page, rect: placement.rect, pixelSize: placement.pixelSize, box: box) }
+                else { wantsRescale = true }
+            }
+            // Until a bitmap exists the inverted image shows, as it would
+            // with the setting off; a stale one is better than that.
+            guard let current else { continue }
+            useClock += 1
+            bitmaps[key]?.lastUse = useClock
+
+            let pageRect = convert(pdfView.convert(page.bounds(for: box), from: page), from: pdfView)
+                .offsetBy(dx: -clipFrame.minX, dy: -clipFrame.minY)
+            let pageLayer = pageLayers[key.page] ?? makePageLayer(key.page)
+            let holdout = holdouts[key] ?? makeHoldout(key, in: pageLayer)
+            let origin = placement.snapped.origin
+            let placed = placement.snapped
+                .offsetBy(dx: -clipFrame.minX - pageRect.minX, dy: -clipFrame.minY - pageRect.minY)
+            if livePages.insert(key.page).inserted { pageLayer.frame = pageRect }
+            holdout.backing.frame = placed
+            holdout.image.frame = holdout.backing.bounds
+            if (holdout.image.contents as AnyObject?) !== current.image {
+                holdout.image.contents = current.image
+            }
+            holdout.image.opacity = Float(brightness)
+            placeSelection(selectionLines(on: page), on: page, imageRect: placement.rect, origin: origin,
+                           in: holdout)
+            placeFindBoxes((page as? ReaderPage)?.findHighlights ?? [], on: page, imageRect: placement.rect,
+                           origin: origin, in: holdout, scale: pdfView.scaleFactor)
+            liveKeys.insert(key)
         }
 
         for (pageID, layer) in pageLayers where !livePages.contains(pageID) {
@@ -321,8 +414,33 @@ final class ImageHoldoutOverlay: NSView {
             holdout.backing.removeFromSuperlayer()
             holdouts[key] = nil
         }
-        prepareNeighbours(of: visible, box: box, backing: backing)
+        let shownBytes = placements.reduce(0) { $0 + Self.bytes(of: $1.pixelSize) }
+        prepareNeighbours(of: visible, box: box, backing: backing, room: cacheBudget - shownBytes)
         if wantsRescale { scheduleRescale() }
+    }
+
+    /// The page's pictures that are held out and inside the displayed box,
+    /// at the size they are on screen. Empty while the page is being scanned.
+    private func placements(on page: PDFPage, box: PDFDisplayBox, backing: CGFloat) -> [Placement] {
+        guard let pdfView, let images = images(on: page), !images.rects.isEmpty else { return [] }
+        let shown = page.bounds(for: box)
+        let crop = page.bounds(for: .cropBox)
+        let pageID = ObjectIdentifier(page)
+        var result: [Placement] = []
+        for (index, picture) in images.rects.enumerated() where images.isPhotograph[index] != false {
+            guard let rect = ImageHoldout.candidate(picture, shownIn: shown, pageArea: crop.width * crop.height)
+            else { continue }
+            let viewRect = convert(pdfView.convert(rect, from: page), from: pdfView)
+            // Whole device pixels, grown outward: PDFKit's own edge pixels
+            // blend the inverted image with the paper, and covering them
+            // fully is what keeps a pale hairline from showing round the
+            // photograph. The bitmap is the image alone, stretched by less
+            // than a pixel to fill.
+            let snapped = backingAlignedRect(viewRect, options: .alignAllEdgesOutward)
+            result.append(Placement(key: ImageKey(page: pageID, index: index), page: page, rect: rect,
+                                    snapped: snapped, pixelSize: Self.pixelSize(for: snapped.size, backing: backing)))
+        }
+        return result
     }
 
     /// The pages that intersect the view right now, worked out from the page
@@ -351,7 +469,7 @@ final class ImageHoldoutOverlay: NSView {
     private func makePageLayer(_ pageID: ObjectIdentifier) -> CALayer {
         let layer = CALayer()
         layer.masksToBounds = true
-        self.layer?.addSublayer(layer)
+        contentLayer.addSublayer(layer)
         pageLayers[pageID] = layer
         return layer
     }
@@ -365,25 +483,82 @@ final class ImageHoldoutOverlay: NSView {
 
     /// The overlay hides PDFKit's own find boxes where they cross a held-out
     /// picture, so it draws those parts itself: same box, same current-match
-    /// outline, in the colours the filter would have produced.
+    /// outline, in the colour the filter gives them on the page.
     private func placeFindBoxes(_ boxes: [ReaderPage.Highlight], on page: PDFPage, imageRect: CGRect,
                                 origin: CGPoint, in holdout: Holdout, scale: CGFloat) {
-        guard let pdfView else { return }
         let crossing = boxes.filter { $0.rect.intersects(imageRect) }
-        while holdout.findBoxes.count > crossing.count { holdout.findBoxes.removeLast().removeFromSuperlayer() }
-        while holdout.findBoxes.count < crossing.count {
-            let layer = CALayer()
-            layer.backgroundColor = Self.matchScreenColor.copy(alpha: Self.matchBoxAlpha)
-            layer.borderColor = Self.matchScreenColor
-            holdout.backing.addSublayer(layer)
-            holdout.findBoxes.append(layer)
-        }
+        resize(&holdout.findBoxes, to: crossing.count, in: holdout.backing, above: nil)
         for (layer, box) in zip(holdout.findBoxes, crossing) {
+            layer.backgroundColor = findInk.copy(alpha: Self.matchBoxAlpha)
+            layer.borderColor = findInk
             // Same 1 pt inset as `ReaderPage.draw`.
-            let inView = convert(pdfView.convert(box.rect.insetBy(dx: 0, dy: 1), from: page), from: pdfView)
-            layer.frame = inView.offsetBy(dx: -origin.x, dy: -origin.y)
+            layer.frame = frame(of: box.rect.insetBy(dx: 0, dy: 1), on: page, origin: origin)
             layer.borderWidth = box.isCurrent ? Self.currentMatchOutline * scale : 0
         }
+    }
+
+    /// PDFKit's selection highlight is hidden under a held-out picture too, so
+    /// the parts of selected lines crossing it are drawn here, the way PDFKit
+    /// draws them in light mode: the picture is shown as light mode shows it,
+    /// so its selection is too (see `selectionInk`).
+    private func placeSelection(_ lines: [CGRect], on page: PDFPage, imageRect: CGRect, origin: CGPoint,
+                                in holdout: Holdout) {
+        let crossing = lines.filter { $0.intersects(imageRect) }
+        resize(&holdout.selectionBoxes, to: crossing.count, in: holdout.backing, above: holdout.image)
+        let ink = Self.selectionInk(active: window?.isKeyWindow == true)
+        for (layer, line) in zip(holdout.selectionBoxes, crossing) {
+            layer.backgroundColor = ink
+            layer.compositingFilter = Self.selectionBlend
+            layer.frame = frame(of: line, on: page, origin: origin)
+        }
+    }
+
+    /// PDFKit's selection colour as light mode shows it, laid over the page
+    /// by multiplying, as PDFKit's own highlight measures on screen (see
+    /// HANDOFF). In a key window it is the system's text selection colour in
+    /// the light appearance; otherwise PDFKit dims the selection to grey.
+    static func selectionInk(active: Bool) -> CGColor {
+        guard active else { return inactiveSelectionInk }
+        var ink = inactiveSelectionInk
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            ink = NSColor.selectedTextBackgroundColor.usingColorSpace(.sRGB)?.cgColor ?? ink
+        }
+        return ink
+    }
+    private static let inactiveSelectionInk = CGColor(srgbRed: 227 / 255, green: 227 / 255, blue: 227 / 255, alpha: 1)
+    private static let selectionBlend: Any? = "multiplyBlendMode"
+
+    private func resize(_ layers: inout [CALayer], to count: Int, in parent: CALayer, above sibling: CALayer?) {
+        while layers.count > count { layers.removeLast().removeFromSuperlayer() }
+        while layers.count < count {
+            let layer = CALayer()
+            if let anchor = layers.last ?? sibling { parent.insertSublayer(layer, above: anchor) }
+            else { parent.addSublayer(layer) }
+            layers.append(layer)
+        }
+    }
+
+    /// A page-space rectangle in a holdout's backing coordinates.
+    private func frame(of rect: CGRect, on page: PDFPage, origin: CGPoint) -> CGRect {
+        guard let pdfView else { return .zero }
+        return convert(pdfView.convert(rect, from: page), from: pdfView).offsetBy(dx: -origin.x, dy: -origin.y)
+    }
+
+    /// The selection's line rectangles on `page`, from a cache rebuilt once per
+    /// selection change. Only pages showing a held-out picture ask, so a large
+    /// selection costs one `selectionsByLine` per change, not one per frame.
+    private func selectionLines(on page: PDFPage) -> [CGRect] {
+        guard let selection = pdfView?.currentSelection, selection.pages.contains(page) else { return [] }
+        if selectionLines == nil {
+            var lines: [ObjectIdentifier: [CGRect]] = [:]
+            for line in selection.selectionsByLine() {
+                for linePage in line.pages {
+                    lines[ObjectIdentifier(linePage), default: []].append(line.bounds(for: linePage))
+                }
+            }
+            selectionLines = lines
+        }
+        return selectionLines?[ObjectIdentifier(page)] ?? []
     }
 
     private func scheduleRescale() {
@@ -395,28 +570,32 @@ final class ImageHoldoutOverlay: NSView {
 
     /// The pages either side of the visible ones are scanned, classified and
     /// drawn ahead, so scrolling onto them does not show a negative first.
-    private func prepareNeighbours(of visible: [PDFPage], box: PDFDisplayBox, backing: CGFloat) {
-        guard let pdfView, let document = pdfView.document,
+    /// Only when they fit in the cache beside what is on screen: otherwise
+    /// they would push out bitmaps that are needed now.
+    private func prepareNeighbours(of visible: [PDFPage], box: PDFDisplayBox, backing: CGFloat, room: Int) {
+        guard let document = pdfView?.document,
               let first = visible.first.map(document.index(for:)),
               let last = visible.last.map(document.index(for:)) else { return }
-        for index in [first - 1, last + 1] where index >= 0 && index < document.pageCount {
-            guard let page = document.page(at: index), let images = images(on: page) else { continue }
-            let rotation = Self.rotation(of: page)
-            for (imageIndex, rect) in images.rects.enumerated() where images.isPhotograph[imageIndex] != false {
-                let key = ImageKey(page: ObjectIdentifier(page), index: imageIndex)
-                if let bitmap = bitmaps[key], bitmap.rotation == rotation,
-                   bitmap.annotationStamp == images.annotationStamp { continue }
-                let size = convert(pdfView.convert(rect, from: page), from: pdfView).size
-                render(key, page: page, rect: rect, pixelSize: Self.pixelSize(for: size, backing: backing),
-                       box: box)
-            }
+        let neighbours = [first - 1, last + 1]
+            .filter { $0 >= 0 && $0 < document.pageCount }
+            .compactMap { document.page(at: $0) }
+            .flatMap { placements(on: $0, box: box, backing: backing) }
+        guard neighbours.reduce(0, { $0 + Self.bytes(of: $1.pixelSize) }) <= room else { return }
+        for placement in neighbours {
+            protectedKeys.insert(placement.key)
+            guard let images = pageImages[placement.key.page] else { continue }
+            if let bitmap = bitmaps[placement.key], bitmap.rotation == Self.rotation(of: placement.page),
+               bitmap.rect == placement.rect, bitmap.annotationStamp == images.annotationStamp { continue }
+            render(placement.key, page: placement.page, rect: placement.rect, pixelSize: placement.pixelSize,
+                   box: box)
         }
     }
 
     // MARK: Finding and drawing
 
-    /// The page's candidates, or nil while the content stream is still being
-    /// scanned on the worker.
+    /// The page's pictures, or nil while the content stream is still being
+    /// scanned on the worker. Independent of the displayed box: placements
+    /// apply the box, so Reader Mode and the rest share one scan.
     private func images(on page: PDFPage) -> PageImages? {
         let pageID = ObjectIdentifier(page)
         if let images = pageImages[pageID] { return images }
@@ -426,11 +605,10 @@ final class ImageHoldoutOverlay: NSView {
             return pageImages[pageID]
         }
         scanning.insert(pageID)
-        let crop = page.bounds(for: .cropBox)
         let stamp = Self.annotationStamp(of: page)
         let generation = self.generation
         worker.async { [weak self] in
-            let rects = ImageHoldout.candidateRects(in: pageRef, pageBounds: crop)
+            let rects = ImageHoldout.pictureRects(in: pageRef)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
@@ -448,11 +626,15 @@ final class ImageHoldoutOverlay: NSView {
     /// the main thread, because they are PDFKit objects.
     private func render(_ key: ImageKey, page: PDFPage, rect: CGRect, pixelSize: CGSize,
                         box: PDFDisplayBox) {
-        guard !rendering.contains(key), let images = pageImages[key.page],
+        let rotation = Self.rotation(of: page)
+        let attempt = Attempt(pixelSize: pixelSize, rotation: rotation, rect: rect)
+        guard !rendering.contains(key), failed[key] != attempt, let images = pageImages[key.page],
               let pageRef = page.pageRef else { return }
         rendering.insert(key)
+        #if DEBUG
+        debugRenderCount += 1
+        #endif
         let transform = page.transform(for: box)
-        let rotation = Self.rotation(of: page)
         let stamp = images.annotationStamp
         let needsVerdict = images.isPhotograph[key.index] == nil
         let annotations = page.displaysAnnotations
@@ -461,6 +643,11 @@ final class ImageHoldoutOverlay: NSView {
         let generation = self.generation
         let job = RenderJob(pageRef: pageRef, transform: transform, rect: rect)
         let side = Self.classifierSide
+        #if DEBUG
+        let fail = debugFailRenders
+        #else
+        let fail = false
+        #endif
 
         worker.async { [weak self] in
             var verdict: Bool?
@@ -470,35 +657,39 @@ final class ImageHoldoutOverlay: NSView {
                     : CGSize(width: max(1, (side * job.boxRect.width / job.boxRect.height).rounded()), height: side)
                 verdict = job.draw(pixelSize: sample)?.makeImage().map(ImageHoldout.looksLikePhotograph) ?? false
             }
-            let context = verdict == false ? nil : job.draw(pixelSize: pixelSize)
+            let context = verdict == false || fail ? nil : job.draw(pixelSize: pixelSize)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
                     self.rendering.remove(key)
                     if let verdict { self.pageImages[key.page]?.isPhotograph[key.index] = verdict }
-                    guard let context else {
-                        self.reposition()
-                        return
-                    }
-                    if !annotations.isEmpty {
+                    if let context {
                         // The context still has the page-to-bitmap transform.
                         for annotation in annotations { annotation.draw(with: box, in: context) }
                     }
-                    guard let image = context.makeImage() else { return }
-                    self.store(Bitmap(image: image, pixelSize: pixelSize, rotation: rotation,
-                                      annotationStamp: stamp, lastUse: self.useClock), for: key)
+                    if let image = context?.makeImage() {
+                        self.store(Bitmap(image: image, pixelSize: pixelSize, rotation: rotation, rect: rect,
+                                          annotationStamp: stamp, lastUse: self.useClock), for: key)
+                    } else if verdict != false {
+                        // Not retried for the same size, turn and box: asking
+                        // again would fail again, on every layout pass.
+                        self.failed[key] = attempt
+                    }
                     self.reposition()
                 }
             }
         }
     }
 
+    /// Keeps the cache within budget by dropping the least recently used
+    /// bitmaps that the last pass neither showed nor drew ahead.
     private func store(_ bitmap: Bitmap, for key: ImageKey) {
         if let old = bitmaps[key] { cacheBytes -= old.bytes }
         bitmaps[key] = bitmap
         cacheBytes += bitmap.bytes
-        while cacheBytes > Self.cacheBudget, bitmaps.count > 1,
-              let oldest = bitmaps.min(by: { $0.value.lastUse < $1.value.lastUse }) {
+        while cacheBytes > cacheBudget,
+              let oldest = bitmaps.filter({ $0.key != key && !protectedKeys.contains($0.key) })
+                  .min(by: { $0.value.lastUse < $1.value.lastUse }) {
             cacheBytes -= oldest.value.bytes
             bitmaps[oldest.key] = nil
         }
@@ -550,6 +741,23 @@ final class ImageHoldoutOverlay: NSView {
             height = (height * maximumBitmapSide / longest).rounded()
         }
         return CGSize(width: max(1, width), height: max(1, height))
+    }
+
+    /// RGBA8, with room for the row padding CoreGraphics adds.
+    private static func bytes(of size: CGSize) -> Int {
+        (Int(size.width) * 4 + 63) / 64 * 64 * Int(size.height)
+    }
+
+    /// The scale that brings `sizes` together within `budget` bytes (1 when
+    /// they already fit). A little under the exact root, for rounding.
+    private static func fit(_ sizes: [CGSize], budget: Int) -> CGFloat {
+        let needed = sizes.reduce(0) { $0 + bytes(of: $1) }
+        guard needed > budget, needed > 0 else { return 1 }
+        return (CGFloat(budget) / CGFloat(needed)).squareRoot() * 0.97
+    }
+
+    private static func scaled(_ size: CGSize, _ factor: CGFloat) -> CGSize {
+        CGSize(width: max(1, (size.width * factor).rounded(.down)), height: max(1, (size.height * factor).rounded(.down)))
     }
 
     private static func differs(_ a: CGSize, _ b: CGSize) -> Bool {

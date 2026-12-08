@@ -672,6 +672,27 @@ final class ReaderViewController: NSViewController {
         return [invert, hue, compress]
     }
 
+    /// What `color`, drawn on the page, looks like on screen after `filters`:
+    /// for painting outside the filtered view in the colour the page shows.
+    /// Core Image's default working space is linear light, as the layer
+    /// filters' is.
+    static func screenColor(of color: CGColor, through filters: [CIFilter]) -> CGColor {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let input = color.converted(to: sRGB, intent: .defaultIntent, options: nil) else { return color }
+        var image = CIImage(color: CIColor(cgColor: input)).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+        for filter in filters {
+            guard let copy = filter.copy() as? CIFilter else { continue }
+            copy.setValue(image, forKey: kCIInputImageKey)
+            guard let output = copy.outputImage else { continue }
+            image = output
+        }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(image, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: sRGB)
+        return CGColor(srgbRed: CGFloat(pixel[0]) / 255, green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255, alpha: 1)
+    }
+
     /// sRGB value to linear light. Core Animation ignores the colour channels of
     /// `inputAVector`, so the lift has to be a plain bias and this is the space
     /// it lands in.
@@ -808,6 +829,7 @@ final class ReaderViewController: NSViewController {
                 imageHoldout = overlay
             }
             overlay.brightness = CGFloat(Prefs.darkModeBrightness)
+            overlay.findInk = Self.screenColor(of: ReaderPage.matchInk, through: pdfView.contentFilters)
         } else if let overlay = imageHoldout {
             overlay.removeFromSuperview()
             imageHoldout = nil
