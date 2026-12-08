@@ -89,6 +89,11 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// One debounce for everything that follows the scroll: the progress
     /// readout and the outline selection.
     private var scrollRefreshPending = false
+    /// Go to Page's label index, built the first time the field is used rather
+    /// than at open, and kept while the same PDFDocument is installed: a
+    /// reload or a re-render installs a new one, which the identity check sees.
+    private var pageJump: PageJump?
+    private weak var pageJumpDocument: PDFDocument?
 
     private var pdfView: ReaderPDFView { readerVC.pdfView }
     private var pageCount: Int { glassineDocument.pdf?.pageCount ?? 0 }
@@ -619,8 +624,11 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             pageField.placeholderString = "0\u{2013}100"
         } else {
             pageField.stringValue = currentPageNumber.map(String.init) ?? ""
-            // Emptying the field should still say what a legal answer looks like.
-            pageField.placeholderString = "1\u{2013}\(pageCount)"
+            // Emptying the field should still say what a legal answer looks like,
+            // and in a book numbered i, ii … A-1 that includes its own labels.
+            let range = "1\u{2013}\(pageCount)"
+            let labelled = pdfView.document.map { pageJump(for: $0).hasLabels } ?? false
+            pageField.placeholderString = labelled ? "\(range) or label" : range
         }
         pageLabel.isHidden = true
         pageField.isHidden = false
@@ -646,18 +654,45 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             endPageEdit()
             window?.makeFirstResponder(pdfView)
         }
-        guard let pdf = pdfView.document, pdf.pageCount > 0,
-              let requested = Int(pageField.stringValue.trimmingCharacters(in: .whitespaces))
-        else { return }
+        guard let pdf = pdfView.document, pdf.pageCount > 0 else { return }
+        let text = pageField.stringValue.trimmingCharacters(in: .whitespaces)
         if showsProgress {
+            guard let requested = Int(text) else { return }
             scrollToProgress(CGFloat(min(max(requested, 0), 100)) / 100)
             return
         }
-        let target = min(max(requested, 1), pdf.pageCount) - 1
+        // A page number or one of the document's page labels. A whole number
+        // past either end that no page is labelled with still clamps to the
+        // first or last page, as it did before labels were accepted.
+        guard let target = pageJump(for: pdf).resolve(text)
+                ?? Int(text).map({ min(max($0, 1), pdf.pageCount) - 1 })
+        else { return }
         let current = pdfView.currentPage.map { pdf.index(for: $0) } ?? NSNotFound
         if target != current, let page = pdf.page(at: target) {
             pdfView.go(to: page)
         }
+    }
+
+    private func pageJump(for pdf: PDFDocument) -> PageJump {
+        if let pageJump, pageJumpDocument === pdf { return pageJump }
+        let jump = PageJump(labels: Self.pageLabels(of: pdf))
+        pageJump = jump
+        pageJumpDocument = pdf
+        return jump
+    }
+
+    /// Every page's label, in page order. Asking a page for its label makes
+    /// PDFKit build the PDFPage, which across 2,000 pages is a noticeable
+    /// pause, so a file whose catalog has no /PageLabels -- most of them --
+    /// is answered without touching a page.
+    static func pageLabels(of pdf: PDFDocument) -> [String?] {
+        if let catalog = pdf.documentRef?.catalog {
+            var labels: CGPDFObjectRef?
+            guard CGPDFDictionaryGetObject(catalog, "PageLabels", &labels) else {
+                return Array(repeating: nil, count: pdf.pageCount)
+            }
+        }
+        return (0..<pdf.pageCount).map { pdf.page(at: $0)?.label }
     }
 
     /// No outline sync here: the reader only ever lays pages out continuously,
@@ -1058,6 +1093,8 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     @objc private func documentDidUnlock(_ notification: Notification) {
         guard let pdf = notification.object as? PDFDocument, pdf === pdfView.document else { return }
+        // Same document object, but its labels were unreadable until now.
+        pageJump = nil
         sidebarVC.documentDidChange(isContinuousMarkdown: showsProgress)
         // The capsule was sized for a page count of 0 while the PDF was locked.
         updateIndicatorMode()
