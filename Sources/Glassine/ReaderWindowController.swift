@@ -89,6 +89,20 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// One debounce for everything that follows the scroll: the progress
     /// readout and the outline selection.
     private var scrollRefreshPending = false
+    /// Go to Page's label index, built the first time the field is used rather
+    /// than at open, and kept while the same PDFDocument is installed: a
+    /// reload or a re-render installs a new one, which the identity check sees.
+    private var pageJump: PageJump?
+    private weak var pageJumpDocument: PDFDocument?
+    /// Whether the installed PDFDocument's catalog has labels that can differ
+    /// from the page numbers, so the indicator asks the current page for its
+    /// label. Decided from the catalog alone, once per document.
+    private var labelsMayDiffer = false
+    private weak var labelsMayDifferDocument: PDFDocument?
+    /// What Go to Page opened with, and on which page: committed unchanged,
+    /// it stays there, even when the number it holds is some other page's
+    /// label.
+    private var pageFieldOpening: (text: String, index: Int)?
 
     private var pdfView: ReaderPDFView { readerVC.pdfView }
     private var pageCount: Int { glassineDocument.pdf?.pageCount ?? 0 }
@@ -452,10 +466,17 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// tall page, where "1 of 1" says nothing and a percentage says everything.
     private var showsProgress: Bool { glassineDocument.isContinuousMarkdown }
 
-    private func indicatorWidth(for pageCount: Int) -> CGFloat {
-        let widest = "Page \(max(pageCount, 1)) of \(max(pageCount, 1))"
-            .size(withAttributes: [.font: indicatorFont]).width
+    /// A labelled document's capsule also holds "XXVIII (N of N)"; a longer
+    /// label is shortened to fit rather than widening it, so the width is
+    /// fixed at open without reading a single label.
+    private func indicatorWidth(for pageCount: Int, labelled: Bool) -> CGFloat {
+        let widest = PageReadout.sizingSamples(pageCount: pageCount, labelled: labelled)
+            .map(measureIndicatorText).max() ?? 0
         return ceil(widest) + 20
+    }
+
+    private func measureIndicatorText(_ text: String) -> CGFloat {
+        text.size(withAttributes: [.font: indicatorFont]).width
     }
 
     /// Sized for "100%", so the capsule does not jitter as the reader scrolls.
@@ -464,7 +485,9 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private var currentIndicatorWidth: CGFloat {
-        showsProgress ? progressIndicatorWidth : indicatorWidth(for: pageCount)
+        if showsProgress { return progressIndicatorWidth }
+        let labelled = pdfView.document.map(pageLabelsMayDiffer(in:)) ?? false
+        return indicatorWidth(for: pageCount, labelled: labelled)
     }
 
     private var indicatorToolTip: String {
@@ -490,11 +513,28 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             updateProgressLabel()
             return
         }
-        guard let number = currentPageNumber, pageCount > 0 else {
+        guard let pdf = pdfView.document, let page = pdfView.currentPage,
+              let number = currentPageNumber, pageCount > 0 else {
             pageLabel.stringValue = ""
+            pageLabel.toolTip = indicatorToolTip
             return
         }
-        indicate(prefix: "Page ", value: "\(number)", trailing: " of \(pageCount)")
+        // Only this page's label, and only when the catalog has some that can
+        // differ from the numbers: the page is already built, so it is cheap.
+        let label = pageLabelsMayDiffer(in: pdf) ? page.label : nil
+        let text = PageReadout.text(index: number - 1, pageCount: pageCount, label: label)
+        var value = text.value
+        if text.isLabelled {
+            // The capsule is sized for a label of about six capitals; a longer
+            // one gives way in the middle, and the tooltip keeps it whole.
+            let room = currentIndicatorWidth - 20 - measureIndicatorText(text.trailing)
+            value = PageReadout.fitted(text.value, within: Double(room)) {
+                Double(self.measureIndicatorText($0))
+            }
+        }
+        indicate(prefix: text.prefix, value: value, trailing: text.trailing)
+        pageLabel.toolTip = value == text.value
+            ? indicatorToolTip : "\(text.string)\n\(indicatorToolTip)"
         if pageField.isHidden { pageField.stringValue = "\(number)" }
     }
 
@@ -505,7 +545,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     /// The readout is one attributed string so the capsule centres it whatever
-    /// its width: the number in label colour, the rest a shade back.
+    /// its width: the number or label in label colour, the rest a shade back.
     private func indicate(prefix: String = "", value: String, trailing: String) {
         let font = indicatorFont
         let text = NSMutableAttributedString(
@@ -611,16 +651,24 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
-    /// Swap the label for the editable field, with the number preselected.
+    /// Swap the label for the editable field, with the number (or the label
+    /// the indicator showed) preselected.
     @objc func beginPageEdit() {
         guard pageCount > 0, pageField.isHidden else { return }
         if showsProgress {
             pageField.stringValue = "\(currentProgressPercent)"
             pageField.placeholderString = "0\u{2013}100"
+            pageFieldOpening = nil
         } else {
-            pageField.stringValue = currentPageNumber.map(String.init) ?? ""
-            // Emptying the field should still say what a legal answer looks like.
-            pageField.placeholderString = "1\u{2013}\(pageCount)"
+            let prefill = pageFieldPrefill ?? ""
+            pageField.stringValue = prefill
+            pageFieldOpening = currentPageNumber.map { (prefill, $0 - 1) }
+            // Emptying the field should still say what a legal answer looks like,
+            // and in a book numbered i, ii … A-1 that includes its own labels,
+            // which come first: a label "1" is found before physical page 1.
+            let range = "1\u{2013}\(pageCount)"
+            let labelled = pdfView.document.map { pageJump(for: $0).hasLabels } ?? false
+            pageField.placeholderString = labelled ? "label or \(range)" : range
         }
         pageLabel.isHidden = true
         pageField.isHidden = false
@@ -646,18 +694,119 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             endPageEdit()
             window?.makeFirstResponder(pdfView)
         }
-        guard let pdf = pdfView.document, pdf.pageCount > 0,
-              let requested = Int(pageField.stringValue.trimmingCharacters(in: .whitespaces))
-        else { return }
+        guard let pdf = pdfView.document, pdf.pageCount > 0 else { return }
+        let text = pageField.stringValue.trimmingCharacters(in: .whitespaces)
         if showsProgress {
+            guard let requested = Int(text) else { return }
             scrollToProgress(CGFloat(min(max(requested, 0), 100)) / 100)
             return
         }
-        let target = min(max(requested, 1), pdf.pageCount) - 1
+        guard let target = pageCommitTarget(for: text, in: pdf) else { return }
         let current = pdfView.currentPage.map { pdf.index(for: $0) } ?? NSNotFound
         if target != current, let page = pdf.page(at: target) {
             pdfView.go(to: page)
         }
+    }
+
+    /// The zero-based page Go to Page's `text` names: one of the document's
+    /// page labels, or a page number. A whole number past either end that no
+    /// page is labelled with still clamps to the first or last page, as it
+    /// did before labels were accepted.
+    func pageTarget(for text: String, in pdf: PDFDocument) -> Int? {
+        pageJump(for: pdf).resolve(text) ?? Int(text).map({ min(max($0, 1), pdf.pageCount) - 1 })
+    }
+
+    /// Where committing `text` goes: nowhere new when it is what the field
+    /// opened with on this page. The physical number offered on a page whose
+    /// label repeats an earlier one can itself be another page's label, and
+    /// an Enter that changed nothing should not jump there.
+    func pageCommitTarget(for text: String, in pdf: PDFDocument) -> Int? {
+        let current = pdfView.currentPage.map { pdf.index(for: $0) }
+        if let opening = pageFieldOpening, opening.text == text, opening.index == current {
+            return current
+        }
+        return pageTarget(for: text, in: pdf)
+    }
+
+    /// What the field opens with: the label the indicator shows, unshortened,
+    /// when committing it unchanged lands back on this page; else the number.
+    var pageFieldPrefill: String? {
+        guard let pdf = pdfView.document, let page = pdfView.currentPage else { return nil }
+        let index = pdf.index(for: page)
+        guard index != NSNotFound else { return nil }
+        guard pageLabelsMayDiffer(in: pdf) else { return String(index + 1) }
+        return PageReadout.prefill(index: index, label: page.label, jump: pageJump(for: pdf))
+    }
+
+    /// The idle readout and its tooltip as shown. For tests.
+    var pageIndicatorReadout: (text: String, toolTip: String?) {
+        (pageLabel.stringValue, pageLabel.toolTip)
+    }
+
+    /// The capsule's fixed width for the installed document. For tests.
+    var pageIndicatorWidthForCurrentDocument: CGFloat { currentIndicatorWidth }
+
+    private func pageJump(for pdf: PDFDocument) -> PageJump {
+        if let pageJump, pageJumpDocument === pdf { return pageJump }
+        let jump = PageJump(labels: Self.pageLabels(of: pdf))
+        pageJump = jump
+        pageJumpDocument = pdf
+        return jump
+    }
+
+    private func pageLabelsMayDiffer(in pdf: PDFDocument) -> Bool {
+        if labelsMayDifferDocument === pdf { return labelsMayDiffer }
+        labelsMayDiffer = Self.pageLabelsMayDiffer(in: pdf)
+        labelsMayDifferDocument = pdf
+        return labelsMayDiffer
+    }
+
+    /// Every page's label, in page order. Asking a page for its label makes
+    /// PDFKit build the PDFPage, which across 2,000 pages is a noticeable
+    /// pause, so a file whose catalog has no labels that could differ from
+    /// the page numbers -- most of them -- is answered without touching a page.
+    static func pageLabels(of pdf: PDFDocument) -> [String?] {
+        guard pageLabelsMayDiffer(in: pdf) else { return Array(repeating: nil, count: pdf.pageCount) }
+        return (0..<pdf.pageCount).map { pdf.page(at: $0)?.label }
+    }
+
+    /// Whether any page can carry a label other than its own number, decided
+    /// from the catalog's /PageLabels without building a page: false with no
+    /// /PageLabels at all, or with only ranges that restate the numbers (the
+    /// "0 << /S /D >>" many generated PDFs carry). Anything this does not
+    /// read -- a tree split into /Kids, an odd entry, an unreadable catalog --
+    /// counts as true, and PDFKit's own labels decide.
+    static func pageLabelsMayDiffer(in pdf: PDFDocument) -> Bool {
+        guard let catalog = pdf.documentRef?.catalog else { return true }
+        var object: CGPDFObjectRef?
+        guard CGPDFDictionaryGetObject(catalog, "PageLabels", &object) else { return false }
+        var tree: CGPDFDictionaryRef?
+        var nums: CGPDFArrayRef?
+        guard CGPDFDictionaryGetDictionary(catalog, "PageLabels", &tree), let tree,
+              CGPDFDictionaryGetArray(tree, "Nums", &nums), let nums
+        else { return true }
+        var ranges: [PageReadout.LabelRange] = []
+        let count = CGPDFArrayGetCount(nums)
+        guard count % 2 == 0 else { return true }
+        for slot in stride(from: 0, to: count, by: 2) {
+            var start: CGPDFInteger = 0
+            var entry: CGPDFDictionaryRef?
+            guard CGPDFArrayGetInteger(nums, slot, &start),
+                  CGPDFArrayGetDictionary(nums, slot + 1, &entry), let entry
+            else { return true }
+            var style: UnsafePointer<CChar>?
+            var prefix: CGPDFStringRef?
+            var first: CGPDFInteger = 1
+            _ = CGPDFDictionaryGetName(entry, "S", &style)
+            _ = CGPDFDictionaryGetString(entry, "P", &prefix)
+            _ = CGPDFDictionaryGetInteger(entry, "St", &first)
+            ranges.append(PageReadout.LabelRange(
+                start: start,
+                style: style.map { String(cString: $0) },
+                prefix: prefix.flatMap { CGPDFStringCopyTextString($0) as String? } ?? "",
+                firstNumber: first))
+        }
+        return !PageReadout.onlyRestatesPageNumbers(ranges)
     }
 
     /// No outline sync here: the reader only ever lays pages out continuously,
@@ -1058,8 +1207,12 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     @objc private func documentDidUnlock(_ notification: Notification) {
         guard let pdf = notification.object as? PDFDocument, pdf === pdfView.document else { return }
+        // Same document object, but its labels were unreadable until now.
+        pageJump = nil
+        labelsMayDifferDocument = nil
         sidebarVC.documentDidChange(isContinuousMarkdown: showsProgress)
-        // The capsule was sized for a page count of 0 while the PDF was locked.
+        // The capsule was sized for a page count of 0 while the PDF was locked,
+        // and without its labels; the readout below re-reads the current one.
         updateIndicatorMode()
         updatePageField()
         observeScrollGeometry()
