@@ -84,6 +84,7 @@ public enum Prefs {
 
     private enum Key {
         static let invertInDarkMode = "invertInDarkMode"
+        static let keepImageColors = "keepImageColors"
         static let darkPaper = "darkPaper"
         static let darkModeBrightness = "darkModeBrightness"
         static let appearance = "appearance"
@@ -131,6 +132,17 @@ public enum Prefs {
         get { defaults.object(forKey: Key.invertInDarkMode) as? Bool ?? true }
         set {
             defaults.set(newValue, forKey: Key.invertInDarkMode)
+            NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
+        }
+    }
+
+    /// While pages are inverted, draw photographs in their own colours rather
+    /// than as negatives. Default on. Only has an effect with
+    /// `invertInDarkMode` on and the app in dark mode. Used by the Mac reader.
+    public static var keepImageColors: Bool {
+        get { defaults.object(forKey: Key.keepImageColors) as? Bool ?? true }
+        set {
+            defaults.set(newValue, forKey: Key.keepImageColors)
             NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
         }
     }

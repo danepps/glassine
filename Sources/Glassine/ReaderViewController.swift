@@ -333,6 +333,25 @@ final class ReaderPDFView: PDFView {
         didSet { highlighter.isInverted = isInverted }
     }
 
+    /// The photographs drawn over this view in their own colours, which have
+    /// to follow PDFKit's page layout and every redraw of a page's markup
+    /// (find boxes and highlights both arrive through `annotationsChanged`).
+    weak var imageHoldout: ImageHoldoutOverlay?
+
+    override func layoutDocumentView() {
+        super.layoutDocumentView()
+        imageHoldout?.pageLayoutChanged()
+    }
+
+    override func annotationsChanged(on page: PDFPage) {
+        super.annotationsChanged(on: page)
+        imageHoldout?.annotationsChanged(on: page)
+    }
+
+    override var displayBox: PDFDisplayBox {
+        didSet { imageHoldout?.pageLayoutChanged() }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChange?()
@@ -606,10 +625,11 @@ final class ReaderViewController: NSViewController {
         let invert: Bool
         let paper: DarkPaper
         let brightness: Double
+        let keepImageColors: Bool
 
         static var current: Self {
             Self(mode: Prefs.appearance, invert: Prefs.invertInDarkMode, paper: Prefs.darkPaper,
-                 brightness: Prefs.darkModeBrightness)
+                 brightness: Prefs.darkModeBrightness, keepImageColors: Prefs.keepImageColors)
         }
     }
     private var appliedPreferences: AppearancePreferences?
@@ -650,6 +670,27 @@ final class ReaderViewController: NSViewController {
         compress.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
         compress.setValue(CIVector(x: lift, y: lift, z: lift, w: 0), forKey: "inputBiasVector")
         return [invert, hue, compress]
+    }
+
+    /// What `color`, drawn on the page, looks like on screen after `filters`:
+    /// for painting outside the filtered view in the colour the page shows.
+    /// Core Image's default working space is linear light, as the layer
+    /// filters' is.
+    static func screenColor(of color: CGColor, through filters: [CIFilter]) -> CGColor {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let input = color.converted(to: sRGB, intent: .defaultIntent, options: nil) else { return color }
+        var image = CIImage(color: CIColor(cgColor: input)).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+        for filter in filters {
+            guard let copy = filter.copy() as? CIFilter else { continue }
+            copy.setValue(image, forKey: kCIInputImageKey)
+            guard let output = copy.outputImage else { continue }
+            image = output
+        }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(image, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: sRGB)
+        return CGColor(srgbRed: CGFloat(pixel[0]) / 255, green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255, alpha: 1)
     }
 
     /// sRGB value to linear light. Core Animation ignores the colour channels of
@@ -768,7 +809,31 @@ final class ReaderViewController: NSViewController {
         if isInverted != invert {
             isInverted = invert
         }
+        updateImageHoldout(active: invert && Prefs.keepImageColors)
         onInversionChanged?(invert)
+    }
+
+    /// Photographs drawn in their own colours above the inverted page; exists
+    /// only while there is an inversion to keep them out of.
+    private var imageHoldout: ImageHoldoutOverlay?
+
+    private func updateImageHoldout(active: Bool) {
+        if active {
+            let overlay = imageHoldout ?? ImageHoldoutOverlay(pdfView: pdfView)
+            if imageHoldout == nil {
+                // Above the page and below the find indicator, and a sibling of
+                // the PDF view rather than a subview, or the filter would invert
+                // it too.
+                view.addSubview(overlay, positioned: .above, relativeTo: pdfView)
+                overlay.pinEdges(to: pdfView)
+                imageHoldout = overlay
+            }
+            overlay.brightness = CGFloat(Prefs.darkModeBrightness)
+            overlay.findInk = Self.screenColor(of: ReaderPage.matchInk, through: pdfView.contentFilters)
+        } else if let overlay = imageHoldout {
+            overlay.removeFromSuperview()
+            imageHoldout = nil
+        }
     }
 
     // MARK: Actions

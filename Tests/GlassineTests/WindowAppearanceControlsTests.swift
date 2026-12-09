@@ -36,6 +36,43 @@ extension MacAppTests {
             #expect(appearancePasses == 3)
             Prefs.appearance = .dark
             #expect(appearancePasses == 4)
+            Prefs.keepImageColors.toggle()
+            #expect(appearancePasses == 5)
+        }
+
+        /// Keep Image Colors draws through a view of its own, which must exist
+        /// only while pages are inverted and the preference is on.
+        @Test @MainActor func keepImageColorsOverlayFollowsInversionAndPreference() throws {
+            _ = NSApplication.shared
+            let name = "GlassineImageHoldoutTests.\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: name))
+            let previous = Prefs.defaults
+            Prefs.defaults = defaults
+            defer {
+                Prefs.defaults = previous
+                defaults.removePersistentDomain(forName: name)
+            }
+            let document = GlassineDocument()
+            defer { document.close() }
+            let reader = ReaderViewController(document: document)
+            reader.view.appearance = NSAppearance(named: .darkAqua)
+            reader.viewWillAppear()
+            func overlays() -> [ImageHoldoutOverlay] { reader.view.subviews.compactMap { $0 as? ImageHoldoutOverlay } }
+
+            Prefs.darkModeBrightness = 0.35
+            #expect(overlays().count == 1)
+            #expect(abs((overlays().first?.brightness ?? 0) - 0.35) < 0.001)
+            Prefs.keepImageColors = false
+            #expect(overlays().isEmpty)
+            Prefs.keepImageColors = true
+            #expect(overlays().count == 1)
+            Prefs.invertInDarkMode = false
+            #expect(overlays().isEmpty)
+            Prefs.invertInDarkMode = true
+            #expect(overlays().count == 1)
+            reader.view.appearance = NSAppearance(named: .aqua)
+            Prefs.darkPaper = .gray
+            #expect(overlays().isEmpty)
         }
 
         @Test(.enabled(if: ProcessInfo.processInfo.environment["GLASSINE_RUN_MENU_TEST"] == "1"))
