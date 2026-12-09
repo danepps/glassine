@@ -51,6 +51,13 @@ images or scripts.
   low-light reading while keeping the chosen background. It is independent of
   window opacity and Reader Mode; Reset returns to normal brightness. The
   standard Reset Dark Mode Brightness menu item also works from the keyboard.
+  Keep Image Colors, on by default, leaves photographs in their own colours
+  while the page around them is inverted; charts and line art still invert
+  with the text.
+- **Page labels.** When a PDF numbers its pages its own way (i, ii, A-1), the
+  toolbar shows the label with the physical place after it, as in
+  ii (2 of 20), and Go to Page (⌥⌘G) accepts the label. A typed number that
+  matches no label is the physical page.
 - **Reader Mode for PDFs.** View ▸ Reader Mode (⌥⌘R) trims outer margins and
   reduces page gaps, with a consistent zoom across the document. Automatic
   detection includes text, scans, figures, footnotes and visible annotations;
