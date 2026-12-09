@@ -99,6 +99,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// label. Decided from the catalog alone, once per document.
     private var labelsMayDiffer = false
     private weak var labelsMayDifferDocument: PDFDocument?
+    /// What Go to Page opened with, and on which page: committed unchanged,
+    /// it stays there, even when the number it holds is some other page's
+    /// label.
+    private var pageFieldOpening: (text: String, index: Int)?
 
     private var pdfView: ReaderPDFView { readerVC.pdfView }
     private var pageCount: Int { glassineDocument.pdf?.pageCount ?? 0 }
@@ -654,13 +658,17 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         if showsProgress {
             pageField.stringValue = "\(currentProgressPercent)"
             pageField.placeholderString = "0\u{2013}100"
+            pageFieldOpening = nil
         } else {
-            pageField.stringValue = pageFieldPrefill ?? ""
+            let prefill = pageFieldPrefill ?? ""
+            pageField.stringValue = prefill
+            pageFieldOpening = currentPageNumber.map { (prefill, $0 - 1) }
             // Emptying the field should still say what a legal answer looks like,
-            // and in a book numbered i, ii … A-1 that includes its own labels.
+            // and in a book numbered i, ii … A-1 that includes its own labels,
+            // which come first: a label "1" is found before physical page 1.
             let range = "1\u{2013}\(pageCount)"
             let labelled = pdfView.document.map { pageJump(for: $0).hasLabels } ?? false
-            pageField.placeholderString = labelled ? "\(range) or label" : range
+            pageField.placeholderString = labelled ? "label or \(range)" : range
         }
         pageLabel.isHidden = true
         pageField.isHidden = false
@@ -693,19 +701,31 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             scrollToProgress(CGFloat(min(max(requested, 0), 100)) / 100)
             return
         }
-        guard let target = pageTarget(for: text, in: pdf) else { return }
+        guard let target = pageCommitTarget(for: text, in: pdf) else { return }
         let current = pdfView.currentPage.map { pdf.index(for: $0) } ?? NSNotFound
         if target != current, let page = pdf.page(at: target) {
             pdfView.go(to: page)
         }
     }
 
-    /// The zero-based page Go to Page's `text` names: a page number or one of
-    /// the document's page labels. A whole number past either end that no
+    /// The zero-based page Go to Page's `text` names: one of the document's
+    /// page labels, or a page number. A whole number past either end that no
     /// page is labelled with still clamps to the first or last page, as it
     /// did before labels were accepted.
     func pageTarget(for text: String, in pdf: PDFDocument) -> Int? {
         pageJump(for: pdf).resolve(text) ?? Int(text).map({ min(max($0, 1), pdf.pageCount) - 1 })
+    }
+
+    /// Where committing `text` goes: nowhere new when it is what the field
+    /// opened with on this page. The physical number offered on a page whose
+    /// label repeats an earlier one can itself be another page's label, and
+    /// an Enter that changed nothing should not jump there.
+    func pageCommitTarget(for text: String, in pdf: PDFDocument) -> Int? {
+        let current = pdfView.currentPage.map { pdf.index(for: $0) }
+        if let opening = pageFieldOpening, opening.text == text, opening.index == current {
+            return current
+        }
+        return pageTarget(for: text, in: pdf)
     }
 
     /// What the field opens with: the label the indicator shows, unshortened,

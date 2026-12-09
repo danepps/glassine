@@ -91,9 +91,9 @@ extension MacAppTests {
                 let shown = try readouts(controller, pdfView, pdf)
                 #expect(shown.map(\.text) == ["i (1 of 6)", "ii (2 of 6)", "A-1 (3 of 6)",
                                               "A-2 (4 of 6)", "1 (5 of 6)", "2 (6 of 6)"])
-                // The prefill is the label when it leads back here; the body's
-                // "1" and "2" are whole numbers in range, which name physical pages.
-                #expect(shown.map(\.prefill) == ["i", "ii", "A-1", "A-2", "5", "6"])
+                // Every label here leads back to its page, the body's "1" and
+                // "2" included: an exact label beats the physical number.
+                #expect(shown.map(\.prefill) == ["i", "ii", "A-1", "A-2", "1", "2"])
                 for (index, readout) in shown.enumerated() {
                     let prefill = try #require(readout.prefill)
                     #expect(controller.pageTarget(for: prefill, in: pdf) == index)
@@ -133,6 +133,25 @@ extension MacAppTests {
                 for (index, readout) in shown.enumerated() {
                     #expect(controller.pageTarget(for: try #require(readout.prefill), in: pdf) == index)
                 }
+            }
+        }
+
+        @Test("Committing the field unchanged stays put, even when its number is another page's label")
+        func unchangedPrefillStays() throws {
+            // Labelled 3, A, A: physical page 3 repeats an earlier label, so it
+            // opens with "3", which as typed text is the first page's label.
+            let data = labelledData(pageLabels: "0 << /P (3) >> 1 << /P (A) >>", pages: 3)
+            try withReader(data) { controller, pdfView, pdf in
+                let shown = try readouts(controller, pdfView, pdf)
+                #expect(shown.map(\.text) == ["3 (1 of 3)", "A (2 of 3)", "A (3 of 3)"])
+                #expect(shown.map(\.prefill) == ["3", "A", "3"])
+                #expect(controller.pageTarget(for: "3", in: pdf) == 0)
+                controller.beginPageEdit()
+                #expect(controller.pageCommitTarget(for: "3", in: pdf) == 2)
+                #expect(controller.pageCommitTarget(for: "A", in: pdf) == 1)
+                // Typed afresh on another page, "3" is the label again.
+                pdfView.go(to: try #require(pdf.page(at: 1)))
+                #expect(controller.pageCommitTarget(for: "3", in: pdf) == 0)
             }
         }
 

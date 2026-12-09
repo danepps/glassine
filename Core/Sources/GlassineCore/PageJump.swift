@@ -4,11 +4,13 @@ import Foundation
 /// one of the document's own page labels (front matter "ii", an appendix's
 /// "A-1"), the way a citation names the page.
 ///
-/// A whole number within the document always means the physical page, as it
-/// always has: the indicator counts physical pages, and letting a label "5"
-/// on physical page 9 take over what "5" means is a separate decision. Any
-/// other input is looked up among the labels, strictest match first, so a
-/// near miss never shadows an exact one further on.
+/// A label typed exactly wins, even over a whole number: the indicator reads
+/// "1 (3 of 20)" on a body page labelled 1, so "1" goes there, to the first
+/// page carrying that label. Only then does a whole number within the
+/// document mean the physical page, so "5" in a book with no page labelled
+/// 5 still goes to the fifth page; a near miss such as a label "5-" never
+/// takes it. Anything else is looked up among the labels, strictest match
+/// first, so a near miss never shadows an exact one further on.
 ///
 /// Built once per document from its labels (index = physical page, zero-based)
 /// and then reused; the platform reads the labels, this only decides.
@@ -27,21 +29,25 @@ public struct PageJump: Sendable {
         let dashless: String
     }
 
-    /// A page whose label is missing, or just repeats its physical number,
-    /// says nothing a whole number does not already say and is left out.
+    /// Every labelled page is kept, even one whose label just repeats its
+    /// physical number: "1" means the first page carrying the label 1, and
+    /// in a book whose two parts are each numbered from 1 that is the first
+    /// part's page, not the second's. A missing label is left out.
     public init(labels: [String?]) {
         pageCount = labels.count
         entries = labels.enumerated().compactMap { index, label in
-            guard let label, !label.isEmpty, label != String(index + 1) else { return nil }
+            guard let label, !label.isEmpty else { return nil }
             let dashed = Self.dashed(label)
             return Entry(index: index, exact: label, folded: Self.folded(label),
                          dashed: dashed, dashless: Self.dashless(dashed))
         }
+        hasLabels = entries.contains { $0.exact != String($0.index + 1) }
     }
 
-    /// True when at least one page carries a label of its own, which is when
-    /// the field is worth telling the reader that labels work.
-    public var hasLabels: Bool { !entries.isEmpty }
+    /// True when at least one page carries a label other than its own
+    /// number, which is when the field is worth telling the reader that
+    /// labels work.
+    public let hasLabels: Bool
 
     /// The zero-based page `input` names, or nil when it names none. A whole
     /// number outside the document is nil unless some page is labelled with
@@ -49,11 +55,11 @@ public struct PageJump: Sendable {
     public func resolve(_ input: String) -> Int? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
+        if let hit = entries.first(where: { $0.exact == text }) { return hit.index }
         if let number = Int(text), number >= 1, number <= pageCount {
             return number - 1
         }
         guard !entries.isEmpty else { return nil }
-        if let hit = entries.first(where: { $0.exact == text }) { return hit.index }
         let folded = Self.folded(text)
         if let hit = entries.first(where: { $0.folded == folded }) { return hit.index }
         let dashed = Self.dashed(text)

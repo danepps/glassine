@@ -89,18 +89,31 @@ struct PageReadoutTests {
         #expect(jump.resolve("3") == 2 && jump.resolve("4") == 3)
     }
 
-    @Test("A whole-number label in range means a physical page, so the number is used")
+    @Test("A whole-number label opens with the label, which leads back to it")
     func prefillNumeric() {
         // Front matter, then the body numbered from 1 again.
         let labels = ["i", "ii", "1", "2", "3"]
         let jump = PageJump(labels: labels)
-        #expect(PageReadout.prefill(index: 2, label: "1", jump: jump) == "3")
-        #expect(PageReadout.prefill(index: 4, label: "3", jump: jump) == "5")
+        #expect(PageReadout.prefill(index: 2, label: "1", jump: jump) == "1")
+        #expect(PageReadout.prefill(index: 4, label: "3", jump: jump) == "3")
+        #expect(jump.resolve("1") == 2 && jump.resolve("3") == 4)
         #expect(PageReadout.prefill(index: 1, label: "ii", jump: jump) == "ii")
-        // A number past the last page cannot mean a physical one: the label stands.
         let late = PageJump(labels: ["10", "11", "12"])
         #expect(PageReadout.prefill(index: 1, label: "11", jump: late) == "11")
         #expect(late.resolve("11") == 1)
+    }
+
+    @Test("Two parts numbered from 1: the second part's pages open with their number")
+    func prefillRestartedNumbering() {
+        let labels = ["1", "2", "1", "2"]
+        let jump = PageJump(labels: labels)
+        #expect(PageReadout.prefill(index: 2, label: "1", jump: jump) == "3")
+        #expect(jump.resolve("3") == 2)
+        // The number can itself be an earlier page's label; the field treats
+        // an unchanged prefill as staying put, so this cannot jump.
+        let clash = PageJump(labels: ["3", "A", "A"])
+        #expect(PageReadout.prefill(index: 2, label: "A", jump: clash) == "3")
+        #expect(clash.resolve("3") == 0)
     }
 
     @Test("No label worth showing: the number, as before")

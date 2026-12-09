@@ -30,7 +30,7 @@ struct PageJumpTests {
         #expect(typeset.resolve("B7") == 1)
     }
 
-    @Test("A whole number in range is the physical page; out of range, nothing")
+    @Test("A whole number in range that is no label is the physical page; out of range, nothing")
     func physical() {
         #expect(fourPages.resolve("3") == 2)
         #expect(fourPages.resolve(" 1 ") == 0)
@@ -39,12 +39,36 @@ struct PageJumpTests {
         #expect(fourPages.resolve("-1") == nil)
     }
 
-    @Test("Numeric labels offset from the physical page do not take over a number")
+    @Test("A whole number that is a label goes to the labelled page")
     func numericLabels() {
         let jump = PageJump(labels: ["i", "ii", "1", "2", "3"])
-        #expect(jump.resolve("2") == 1)
+        #expect(jump.resolve("1") == 2)
+        #expect(jump.resolve("2") == 3)
+        #expect(jump.resolve("3") == 4)
+        // No page is labelled 4 or 5: those are still physical pages.
+        #expect(jump.resolve("4") == 3)
         #expect(jump.resolve("5") == 4)
         #expect(jump.resolve("ii") == 1)
+    }
+
+    @Test("A repeated numeric label means its first page, even where it is that page's own number")
+    func restartedNumbering() {
+        let jump = PageJump(labels: ["1", "2", "1", "2", "x"])
+        #expect(jump.resolve("1") == 0)
+        #expect(jump.resolve("2") == 1)
+        #expect(jump.resolve("3") == 2)
+        #expect(jump.resolve("5") == 4)
+        #expect(jump.hasLabels)
+    }
+
+    @Test("Only an exact label beats a physical page; a looser match does not")
+    func looseMatchesYield() {
+        let jump = PageJump(labels: ["5-", "A", "B", "C", "D", "E"])
+        #expect(jump.resolve("5") == 4)
+        #expect(jump.resolve("5-") == 0)
+        // Past the last page a number can still find a loose match.
+        let short = PageJump(labels: ["9-", "A"])
+        #expect(short.resolve("9") == 0)
     }
 
     @Test("A number past the last page can still be a label")
@@ -53,6 +77,7 @@ struct PageJumpTests {
         #expect(jump.resolve("11") == 1)
         #expect(jump.resolve("2") == 1)
         #expect(jump.resolve("13") == nil)
+        #expect(jump.resolve("12") == 2)
     }
 
     @Test("Duplicate labels: the first in the document wins, tier by tier")

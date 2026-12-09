@@ -82,9 +82,10 @@ public enum PageReadout {
 
     /// What Go to Page opens with on the zero-based page `index`: the label
     /// the indicator shows, if typing it back unchanged lands on this same
-    /// page, and the physical number otherwise. A label can fail that when an
-    /// earlier page carries it too, or when it is a whole number in range,
-    /// which `PageJump` always reads as a physical page.
+    /// page, and the physical number otherwise. A label fails that when an
+    /// earlier page carries it too. The number can itself be some other
+    /// page's label, so committing the prefill unchanged should stay put
+    /// rather than resolve it again.
     public static func prefill(index: Int, label: String?, jump: PageJump) -> String {
         if let label = distinctLabel(label, index: index), jump.resolve(label) == index {
             return label
