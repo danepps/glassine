@@ -229,6 +229,38 @@ extension MacAppTests {
             }
         }
 
+        private func recentPaths() -> [String] {
+            Prefs.flushRecentDocumentWrites()
+            return Prefs.recentDocuments.map(\.path)
+        }
+
+        @Test("An outside rewrite does not move the PDF up Recents; opening and Save As record it")
+        func reloadLeavesRecentsAlone() async throws {
+            try await withDocument { document, url in
+                #expect(recentPaths().first == url.standardizedFileURL.path, "opening records it")
+                // Something else is opened later.
+                let other = url.deletingLastPathComponent().appendingPathComponent("Other.pdf")
+                try Self.pdfData(pages: 1).write(to: other)
+                Prefs.noteRecentDocument(other, pageCount: 1)
+                #expect(recentPaths().first == other.standardizedFileURL.path)
+                let pdf = try #require(document.pdf)
+                try Self.pdfData(pages: 3).write(to: url, options: .atomic)
+                try await waitUntil { document.pdf !== pdf }
+                #expect(recentPaths().first == other.standardizedFileURL.path,
+                        "a reload is not an open")
+                // Save As records the new location.
+                let copy = url.deletingLastPathComponent().appendingPathComponent("Copy.pdf")
+                var saveError: Error?
+                var saved = false
+                document.save(to: copy, ofType: UTType.pdf.identifier, for: .saveAsOperation) { error in
+                    saveError = error; saved = true
+                }
+                try await waitUntil { saved }
+                #expect(saveError == nil)
+                #expect(recentPaths().first == copy.standardizedFileURL.path)
+            }
+        }
+
         @Test("An outside rewrite after highlights were saved offers nothing back")
         func outsideRewriteAfterSaveOffersNothing() async throws {
             try await withDocument { document, url in
