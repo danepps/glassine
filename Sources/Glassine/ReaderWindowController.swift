@@ -1171,8 +1171,16 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Window / tabs
 
+    /// Set by the first `showWindow`. AppKit calls `showWindow` again every
+    /// time a document that is already open is opened again (Finder, Open
+    /// Recent, the Recents picker, a glassine: link), and the window's own
+    /// state cannot tell the two apart: a minimised window is not visible.
+    private var didShowOnce = false
+
     override func showWindow(_ sender: Any?) {
-        if let window, !window.isVisible {
+        let firstShow = !didShowOnce
+        didShowOnce = true
+        if firstShow, let window, !window.isVisible {
             // Front-to-back: adopt the frontmost existing reader window as tab host.
             let host = NSApp.orderedWindows.first {
                 $0 !== window && $0.isVisible && !$0.isMiniaturized
@@ -1191,6 +1199,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         RecentsWindowController.shared.hide()
         // Apply the appearance after joining the tab group.
         applyWindowAppearance()
+        // Opened again: bringing it forward is all. The rest would reload and
+        // re-expand the outline, take focus from the field the reader was
+        // typing in and restart Reader Mode's analysis.
+        guard firstShow else { return }
         window?.makeFirstResponder(pdfView)
         // A plain PDF is never installed through documentDidReplacePDF, so this
         // is the one chance to read its outline; a Markdown document has no PDF
