@@ -289,6 +289,62 @@ extension MacAppTests {
             }
         }
 
+        // MARK: Find menu
+
+        /// One page with a line of real text on it, so there is something to
+        /// select.
+        private func textPDF(at url: URL) throws {
+            let data = NSMutableData()
+            let consumer = try #require(CGDataConsumer(data: data))
+            var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let context = try #require(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+            context.beginPDFPage(nil)
+            context.textPosition = CGPoint(x: 72, y: 700)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(
+                string: "A sample sentence about tea.",
+                attributes: [.font: NSFont.systemFont(ofSize: 14)]))
+            CTLineDraw(line, context)
+            context.endPDFPage()
+            context.closePDF()
+            try (data as Data).write(to: url)
+        }
+
+        @Test("Find Next, Find Previous and Use Selection for Find are disabled with nothing to use")
+        func findMenuValidation() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Text.pdf")
+                try textPDF(at: url)
+                let (document, reader) = try open(url)
+                defer { document.close() }
+                let view = try #require(try split(of: reader).splitViewItems.last?.viewController
+                    as? ReaderViewController)
+                func enabled(_ action: Selector) -> Bool {
+                    reader.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+                }
+                let next = #selector(ReaderWindowController.findNext(_:))
+                let previous = #selector(ReaderWindowController.findPrevious(_:))
+                let useSelection = #selector(ReaderWindowController.useSelectionForFind(_:))
+
+                #expect(!enabled(next) && !enabled(previous) && !enabled(useSelection))
+
+                let pdf = try #require(document.pdf)
+                // Not `findString`: the document reports its matches to the find
+                // controller as if the reader had searched.
+                let page = try #require(pdf.page(at: 0))
+                let selection = try #require(page.selection(for: CGRect(x: 60, y: 690, width: 400, height: 30)))
+                try #require(selection.string?.contains("sentence") == true)
+                view.pdfView.setCurrentSelection(selection, animate: false)
+                #expect(enabled(useSelection))
+                #expect(!enabled(next), "a selection is not a query")
+
+                reader.useSelectionForFind(nil)
+                #expect(enabled(next) && enabled(previous))
+
+                view.pdfView.setCurrentSelection(nil, animate: false)
+                #expect(!enabled(useSelection))
+            }
+        }
+
         // MARK: Print and Export
 
         /// Holds every job, and drops a waiting one when another arrives with

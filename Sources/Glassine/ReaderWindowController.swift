@@ -1377,6 +1377,13 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             // In a continuous document this edits the progress percentage
             // instead, so the only thing that disables it is having no document.
             return pageCount > 0
+        case #selector(findNext(_:)), #selector(findPrevious(_:)):
+            // With neither matches nor a query, a step has nothing to do.
+            return !findController.matches.isEmpty
+                || !sidebarVC.searchResults.queryField.stringValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case #selector(useSelectionForFind(_:)):
+            return pdfView.currentSelection?.string?.isEmpty == false
         default:
             break
         }
