@@ -1285,10 +1285,14 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             runPrintOperation(for: document)
             return
         }
-        glassineDocument.paginatedDocumentForOutput { [weak self] result in
+        glassineDocument.paginatedDocumentForOutput(purpose: "print") { [weak self] result in
             switch result {
             case .success(let document):
                 self?.runPrintOperation(for: document)
+            case .failure(MarkdownRenderError.superseded):
+                // Print was chosen again while this one waited to be typeset;
+                // the newer request opens the print panel.
+                break
             case .failure(let error):
                 self?.glassineDocument.presentError(error)
             }
