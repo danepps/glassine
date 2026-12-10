@@ -139,6 +139,96 @@ extension MacAppTests {
             }
         }
 
+        /// A writer that rewrites the file in place, slowly, delivers nothing
+        /// to the watcher until it stops; the highlight save can fire first.
+        @Test("A highlight save that fires during a slow in-place rewrite does not write over it")
+        func saveDuringInPlaceRewriteDefers() async throws {
+            try await withDocument { document, url in
+                let pdf = try #require(document.pdf)
+                let added = try highlight(document)
+                #expect(added > 0)
+                var offered: (markdown: String, count: Int)?
+                document.lostHighlightsHandler = { markdown, count in offered = (markdown, count) }
+                // The writer has truncated the file and written its header,
+                // nothing a PDF can be read from yet.
+                let rebuilt = try Self.pdfData(pages: 4)
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: 0)
+                try handle.write(contentsOf: rebuilt.prefix(16))
+                // The debounced save fires now, before the watcher has heard.
+                var saved = false
+                document.flushHighlights { _ in saved = true }
+                try await waitUntil { saved }
+                #expect(try Data(contentsOf: url) == rebuilt.prefix(16),
+                        "the save must not replace a file another program is writing")
+                #expect(document.pdf === pdf, "a half-written file cannot be loaded")
+                #expect(document.isDocumentEdited, "the highlights are still unsaved")
+                // Past the highlight debounce: nothing left armed writes either.
+                try await Task.sleep(for: .milliseconds(1800))
+                #expect(try Data(contentsOf: url) == rebuilt.prefix(16))
+                // The writer finishes; the file on disk wins, and the highlights
+                // are offered back.
+                try handle.write(contentsOf: rebuilt.dropFirst(16))
+                try handle.close()
+                try await waitUntil { document.pdf !== pdf }
+                #expect(document.pdf?.pageCount == 4)
+                #expect(!document.isDocumentEdited)
+                #expect(offered?.count == added)
+                try await Task.sleep(for: .milliseconds(1800))
+                #expect(try Data(contentsOf: url) == rebuilt)
+            }
+        }
+
+        @Test("A reload that fails on a half-written file leaves no armed save to write over it")
+        func failedReloadLeavesNoOverwrite() async throws {
+            try await withDocument { document, url in
+                let pdf = try #require(document.pdf)
+                let added = try highlight(document)   // arms the 1.5 s save
+                var offered: Int?
+                document.lostHighlightsHandler = { _, count in offered = count }
+                let rebuilt = try Self.pdfData(pages: 4)
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: 0)
+                try handle.write(contentsOf: rebuilt.prefix(16))
+                // The watcher's reload fails on the fragment, then the armed
+                // save fires.
+                try await Task.sleep(for: .milliseconds(2000))
+                #expect(try Data(contentsOf: url) == rebuilt.prefix(16))
+                #expect(document.pdf === pdf)
+                #expect(document.isDocumentEdited)
+                try handle.write(contentsOf: rebuilt.dropFirst(16))
+                try handle.close()
+                try await waitUntil { document.pdf !== pdf }
+                #expect(document.pdf?.pageCount == 4)
+                #expect(offered == added)
+                #expect(try Data(contentsOf: url) == rebuilt)
+            }
+        }
+
+        @Test("A highlight save after an unnoticed complete rewrite reloads instead of saving")
+        func saveAfterUnnoticedRewriteReloads() async throws {
+            try await withDocument { document, url in
+                let pdf = try #require(document.pdf)
+                let added = try highlight(document)
+                var offered: Int?
+                document.lostHighlightsHandler = { _, count in offered = count }
+                let rebuilt = try Self.pdfData(pages: 3)
+                try rebuilt.write(to: url)
+                // Inside the watcher's debounce: only the save's own check can
+                // see the new revision.
+                var saveError: Error?
+                var saved = false
+                document.flushHighlights { error in saveError = error; saved = true }
+                try await waitUntil { saved }
+                #expect(saveError == nil)
+                #expect(try Data(contentsOf: url) == rebuilt)
+                #expect(document.pdf !== pdf)
+                #expect(document.pdf?.pageCount == 3)
+                #expect(!document.isDocumentEdited)
+                #expect(offered == added)
+            }
+        }
+
         @Test("An outside rewrite after highlights were saved offers nothing back")
         func outsideRewriteAfterSaveOffersNothing() async throws {
             try await withDocument { document, url in

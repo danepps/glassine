@@ -225,6 +225,18 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
                 userInfo: [NSLocalizedDescriptionKey: "This PDF has no location to save to."]))
             return
         }
+        // Another program may be rewriting the file: the watcher hears nothing
+        // until a writer stops, so the debounce can fire first. The file on
+        // disk wins, as in a watcher reload. If the new revision cannot be read
+        // yet (half written), nothing is saved and the highlights stay unsaved
+        // until the writer's next event reloads it; a close then reviews them.
+        // A missing file is left to the save, as before: it either fails with
+        // an error or recreates the file, and a writer still writes after it.
+        if let current = PDFSourceSignature(url: url), current != pdfSourceSignature {
+            MainActor.assumeIsolated { reloadPDFFromDisk() }
+            finishHighlightSave(error: nil)
+            return
+        }
         highlightSaveInProgress = true
         save(to: url, ofType: UTType.pdf.identifier, for: .saveOperation) { [self] error in
             highlightSaveInProgress = false
@@ -410,7 +422,8 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             }
         } catch {
             // Usually a file caught half-written; the writer's next event brings
-            // another try. Until then the last good PDF stays on screen.
+            // another try. Until then the last good PDF stays on screen, and
+            // a highlight save, seeing another revision, writes nothing.
             NSLog("Glassine: could not reload \(url.lastPathComponent): \(error)")
         }
     }
