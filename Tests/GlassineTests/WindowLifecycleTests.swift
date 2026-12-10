@@ -385,9 +385,12 @@ extension MacAppTests {
         /// the same key, as the real render queue does.
         private final class KeyedTypesetter: MarkdownTypesetter {
             var pending: [(key: String, completion: (Result<RenderedMarkdown, Error>) -> Void)] = []
+            /// Every key asked for, in order, dropped jobs included.
+            var requested: [String] = []
 
             func render(html: String, baseURL: URL?, key: String, layout: MarkdownLayout,
                         completion: @escaping (Result<RenderedMarkdown, Error>) -> Void) {
+                requested.append(key)
                 if let index = pending.firstIndex(where: { $0.key == key }) {
                     pending.remove(at: index).completion(.failure(MarkdownRenderError.superseded))
                 }
@@ -400,6 +403,11 @@ extension MacAppTests {
                 page.setBounds(CGRect(x: 0, y: 0, width: 612, height: height), for: .mediaBox)
                 pdf.insert(page, at: 0)
                 pending.removeFirst().completion(.success(RenderedMarkdown(data: Data(), document: pdf)))
+            }
+
+            /// Ends the first job as a newer one would, which opens nothing.
+            func dropFirst() {
+                pending.removeFirst().completion(.failure(MarkdownRenderError.superseded))
             }
 
             func releaseIfIdle() {}
@@ -429,6 +437,39 @@ extension MacAppTests {
 
                 #expect(typesetter.pending.count == 2)
                 #expect(exported == nil, "the export is still waiting for its render")
+            }
+        }
+
+        @Test("Print chosen again while the first is still being typeset is ignored")
+        func printWhilePreparingIsIgnored() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Memo.md")
+                try "# Memo\n\nSome text.".write(to: url, atomically: true, encoding: .utf8)
+                Prefs.markdownLayout = .continuous
+                let document = try GlassineDocument(contentsOf: url,
+                                                    ofType: GlassineDocument.markdownType.identifier)
+                defer { document.close() }
+                let typesetter = KeyedTypesetter()
+                document.markdownTypesetter = typesetter
+                document.makeWindowControllers()
+                try #require(typesetter.pending.count == 1)
+                typesetter.succeedFirst(height: 18_000)
+                try #require(document.needsPaginatedOutput)
+                let reader = try #require(document.windowControllers.first as? ReaderWindowController)
+                let before = typesetter.requested.count
+
+                // No job is ever finished with a document, so no print panel opens.
+                reader.printReaderDocument(nil)
+                reader.printReaderDocument(nil)
+                #expect(typesetter.requested.count == before + 1, "the second Print is not typeset")
+                #expect(reader.isPreparingPrint)
+
+                // Once the typeset ends, however it ends, Print works again.
+                typesetter.dropFirst()
+                #expect(!reader.isPreparingPrint)
+                reader.printReaderDocument(nil)
+                #expect(typesetter.requested.count == before + 2)
+                typesetter.dropFirst()
             }
         }
     }

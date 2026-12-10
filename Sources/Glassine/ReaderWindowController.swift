@@ -1271,10 +1271,16 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarItem?.isCollapsed = false
     }
 
+    /// True from the moment a Markdown document starts typesetting its print
+    /// copy until that typeset finishes, whichever way. The render queue drops
+    /// only a job still waiting, so a second Print during a typeset already
+    /// under way would be typeset too and open a second print panel.
+    private(set) var isPreparingPrint = false
+
     /// The window owns Print so PDFKit cannot intercept it when the page view,
     /// sidebar, or a text field has focus.
     @objc func printReaderDocument(_ sender: Any?) {
-        guard glassineDocument.canPrint else { return }
+        guard glassineDocument.canPrint, !isPreparingPrint else { return }
         guard glassineDocument.needsPaginatedOutput else {
             // Print workers cannot inherit the thread-local output guard.
             // Give them a detached copy with original bounds and no find ink.
@@ -1285,13 +1291,14 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             runPrintOperation(for: document)
             return
         }
+        isPreparingPrint = true
         glassineDocument.paginatedDocumentForOutput(purpose: "print") { [weak self] result in
+            self?.isPreparingPrint = false
             switch result {
             case .success(let document):
                 self?.runPrintOperation(for: document)
             case .failure(MarkdownRenderError.superseded):
-                // Print was chosen again while this one waited to be typeset;
-                // the newer request opens the print panel.
+                // Dropped from the queue for a newer job with the same key.
                 break
             case .failure(let error):
                 self?.glassineDocument.presentError(error)
