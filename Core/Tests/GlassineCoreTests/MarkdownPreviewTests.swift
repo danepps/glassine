@@ -101,7 +101,8 @@ struct MarkdownPreviewTests {
         #expect(html.contains("<a>sibling</a>"))
         #expect(!html.contains("docs/other.md"))
         #expect(html.contains("a:not([href]) { color: inherit; }"))
-        #expect(html.contains("default-src 'none'; img-src data:; style-src 'unsafe-inline'"))
+        #expect(html.contains("default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+                              + "base-uri 'none'; form-action 'none'"))
     }
 
     @Test("UTF-16 is decoded and unreadable or missing files report errors")
@@ -243,7 +244,8 @@ struct MarkdownPreviewTests {
         #expect(html.contains("</main>\n</body>"))
         #expect(html.contains("<h2 id=\"first-part\">First part</h2>"))
         #expect(!html.contains("<script"))
-        #expect(html.contains("content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\""))
+        #expect(html.contains("content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+                              + "base-uri 'none'; form-action 'none'\""))
     }
 
     @Test("Indentation is relative to the shallowest heading in the document")

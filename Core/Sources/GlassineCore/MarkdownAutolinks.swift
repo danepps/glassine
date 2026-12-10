@@ -102,6 +102,12 @@ struct MarkdownAutolinker: MarkupRewriter {
     /// `continuesIntoMarkup` is true the text is followed directly by
     /// emphasis or strikethrough, and an address that reaches its very end is
     /// left as text.
+    ///
+    /// Linear in the length of `text`: a candidate is scanned to its end only
+    /// once its host has been seen to start, and once one runs into the
+    /// markup every later one in the run would too, so the scan stops there.
+    /// Otherwise `http://(` repeated was scanned to the end of the run from
+    /// every scheme in it.
     static func segments(in text: String, continuesIntoMarkup: Bool = false) -> [Segment] {
         let scalars = Array(text.unicodeScalars)
         var segments: [Segment] = []
@@ -113,13 +119,19 @@ struct MarkdownAutolinker: MarkupRewriter {
                 index += 1
                 continue
             }
-            var end = index + scheme
-            while end < scalars.count, !endsAddress(scalars, at: end) { end += 1 }
-            let reachedEnd = end == scalars.count
-            end = trimmedEnd(scalars, start: index, end: end)
             let hostStart = index + scheme
-            guard end > hostStart, isHostCharacter(scalars[hostStart]),
-                  !(reachedEnd && continuesIntoMarkup) else {
+            guard hostStart < scalars.count, isHostCharacter(scalars[hostStart]) else {
+                index = hostStart
+                continue
+            }
+            var end = hostStart
+            while end < scalars.count, !endsAddress(scalars, at: end) { end += 1 }
+            // No later candidate in the run can end before the run does.
+            if end == scalars.count && continuesIntoMarkup { break }
+            end = trimmedEnd(scalars, start: index, end: end)
+            // Trimming stops at the host's first character, so this is a
+            // guard against a future rule rather than a case that occurs.
+            guard end > hostStart else {
                 index = hostStart
                 continue
             }
