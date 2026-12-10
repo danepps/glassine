@@ -9,6 +9,12 @@ import Foundation
 /// file, rename it into place) leaves the original vnode untouched and shows up
 /// only as a write on the directory.
 ///
+/// Either vnode can go away under it: the file is replaced, or the whole
+/// directory is removed and made again (a build that empties its output
+/// folder). Both descriptors are then reopened by path, quickly at first and
+/// then, while the file is still missing, every `slowReopenDelay` until it
+/// comes back or the watcher stops.
+///
 /// Every event is debounced and then gated on a `(inode, mtime, size)`
 /// signature, so a save that rewrites identical bytes, or one editor's flurry of
 /// writes, produces at most one callback.
@@ -26,6 +32,7 @@ public final class FileWatcher: @unchecked Sendable {
     private static let debounce: TimeInterval = 0.25
     private static let reopenDelay: TimeInterval = 0.2
     private static let maxReopenAttempts = 5
+    private static let slowReopenDelay: TimeInterval = 1.5
 
     /// Delivered on the main actor.
     private let onChange: @MainActor @Sendable () -> Void
@@ -38,6 +45,9 @@ public final class FileWatcher: @unchecked Sendable {
     private var signature: Signature?
     private var pending: DispatchWorkItem?
     private var reopenAttempts = 0
+    /// Bumped by every `scheduleReopen()`, so only the latest scheduled retry
+    /// runs: one chain of retries, never several.
+    private var reopenGeneration = 0
     private var stopped = false
     /// Bumped by `acceptCurrentState()` and `retarget(to:)`. A change already on
     /// its way to the main actor carries the epoch it was seen in, and is dropped
@@ -133,10 +143,7 @@ public final class FileWatcher: @unchecked Sendable {
                 source.setEventHandler { [weak self] in self?.handleFileEvent() }
                 source.setCancelHandler { close(descriptor) }
                 fileSource = source
-                reopenAttempts = 0
                 source.resume()
-            } else {
-                scheduleReopen()
             }
         }
 
@@ -144,13 +151,23 @@ public final class FileWatcher: @unchecked Sendable {
             let directory = url.deletingLastPathComponent()
             let descriptor = open(directory.path, O_EVTONLY)
             if descriptor >= 0 {
+                // Delete, rename and revoke are the directory itself going away;
+                // a write is something inside it changing.
                 let source = DispatchSource.makeFileSystemObjectSource(
-                    fileDescriptor: descriptor, eventMask: [.write], queue: queue)
-                source.setEventHandler { [weak self] in self?.scheduleNotify() }
+                    fileDescriptor: descriptor,
+                    eventMask: [.write, .delete, .rename, .revoke],
+                    queue: queue)
+                source.setEventHandler { [weak self] in self?.handleDirectoryEvent() }
                 source.setCancelHandler { close(descriptor) }
                 directorySource = source
                 source.resume()
             }
+        }
+
+        if fileSource != nil && directorySource != nil {
+            reopenAttempts = 0
+        } else {
+            scheduleReopen()
         }
     }
 
@@ -168,12 +185,46 @@ public final class FileWatcher: @unchecked Sendable {
         scheduleNotify()
     }
 
+    private func handleDirectoryEvent() {
+        guard !stopped, let source = directorySource else { return }
+        // The directory itself was removed or moved. Its descriptor names a
+        // vnode nothing will write to again, and the file descriptor (if any)
+        // no longer belongs to the path: drop both and find the path again.
+        if !source.data.isDisjoint(with: [.delete, .rename, .revoke]) {
+            source.cancel()
+            directorySource = nil
+            fileSource?.cancel()
+            fileSource = nil
+            reopenAttempts = 0
+            scheduleReopen()
+        }
+        scheduleNotify()
+    }
+
+    /// Retry `openSources()` later. The quick tries cover an atomic save's
+    /// moment without a file. After them, keep trying slowly only while the
+    /// file itself is missing: nothing left open would report its return. A
+    /// directory that cannot be opened while the file can (a sandbox may allow
+    /// one and not the other) gets only the quick tries, so it cannot poll
+    /// for ever.
     private func scheduleReopen() {
-        guard !stopped, reopenAttempts < Self.maxReopenAttempts else { return }
+        guard !stopped else { return }
+        let quick = reopenAttempts < Self.maxReopenAttempts
+        guard quick || fileSource == nil else { return }
         reopenAttempts += 1
-        queue.asyncAfter(deadline: .now() + Self.reopenDelay) { [weak self] in
-            guard let self, !self.stopped, self.fileSource == nil else { return }
+        reopenGeneration &+= 1
+        let generation = reopenGeneration
+        let delay = quick ? Self.reopenDelay : Self.slowReopenDelay
+        // Weak, so a pending retry neither keeps the watcher alive nor runs
+        // after it is gone; `stopped` ends the chain after `stop()`.
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped, generation == self.reopenGeneration,
+                  self.fileSource == nil || self.directorySource == nil else { return }
+            let fileWasMissing = self.fileSource == nil
             self.openSources()
+            // Nothing may have reported the file's return (the directory
+            // source was not open when it was written), so check it now.
+            if fileWasMissing && self.fileSource != nil { self.scheduleNotify() }
         }
     }
 
