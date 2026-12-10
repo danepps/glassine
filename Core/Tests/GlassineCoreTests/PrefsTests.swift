@@ -439,6 +439,65 @@ struct PrefsTests {
         }
     }
 
+    @Test("A renamed file that is reopened leaves one Recents entry and one row")
+    func renamedAndReopened() throws {
+        try withIsolatedDefaults {
+            let directory = TempDirectory()
+            let original = directory.write(Data("pdf".utf8), to: "draft.pdf")
+            Prefs.noteRecentDocument(original, pageCount: 2)
+            Prefs.flushRecentDocumentWrites()
+
+            let renamed = directory.url.appendingPathComponent("final.pdf")
+            try FileManager.default.moveItem(at: original, to: renamed)
+            Prefs.noteRecentDocument(renamed, pageCount: 5)
+            Prefs.flushRecentDocumentWrites()
+            let path = renamed.standardizedFileURL.path
+
+            // The old entry's bookmark leads to the reopened file: one row, the
+            // newer entry's.
+            let rows = RecentsModel.rows()
+            #expect(rows.map(\.key) == [path])
+            #expect(rows.first?.pageCount == 5)
+            #expect(Prefs.recentDocuments.map(\.path) == [path])
+            #expect(RecentsModel.rows().map(\.key) == [path])
+        }
+    }
+
+    @Test("A file moved over an older entry's path keeps the more recent entry")
+    func movedOverOlderEntry() throws {
+        try withIsolatedDefaults {
+            let directory = TempDirectory()
+            let older = directory.write(Data("old".utf8), to: "report.pdf")
+            Prefs.noteRecentDocument(older, pageCount: 3)
+            let newer = directory.write(Data("new".utf8), to: "report-v2.pdf")
+            Prefs.noteRecentDocument(newer, pageCount: 8)
+            Prefs.flushRecentDocumentWrites()
+
+            // The newer file replaces the older one under the older name.
+            try FileManager.default.removeItem(at: older)
+            try FileManager.default.moveItem(at: newer, to: older)
+            let path = older.standardizedFileURL.path
+
+            let rows = RecentsModel.rows()
+            #expect(rows.map(\.key) == [path])
+            #expect(rows.first?.pageCount == 8)
+            #expect(Prefs.recentDocuments.map(\.path) == [path])
+            #expect(Prefs.recentDocuments.first?.pageCount == 8)
+        }
+    }
+
+    @Test("A damaged element in the stored recents list loses only itself")
+    func damagedRecentElement() {
+        withIsolatedDefaults {
+            Prefs.defaults.set([["path": "/tmp/first.pdf", "date": 1.0],
+                                "not a dictionary",
+                                ["no path": true],
+                                ["path": "/tmp/second.pdf", "date": 2.0]],
+                               forKey: "recentDocuments")
+            #expect(Prefs.recentDocuments.map(\.path) == ["/tmp/first.pdf", "/tmp/second.pdf"])
+        }
+    }
+
     @Test("The appearance override hook fires from the setter, in order")
     func appearanceHook() {
         withIsolatedDefaults {
