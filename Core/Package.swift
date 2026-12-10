@@ -19,10 +19,12 @@ let package = Package(
         .library(name: "GlassineCore", targets: ["GlassineCore"])
     ],
     dependencies: [
-        // Same pin as the root manifest: swift-markdown's own manifest depends
-        // on swift-cmark by *branch*, so SwiftPM refuses a version range and
-        // the revision is spelled out. Both must stay identical or the two
-        // packages resolve to two copies.
+        // Pinned by revision: swift-markdown's own manifest depends on
+        // swift-cmark by *branch*, so SwiftPM refuses a version range and the
+        // revision is spelled out. This is the only declaration of the
+        // dependency; the root manifest gets it through this package. After
+        // changing the revision, resolve both packages so the root
+        // Package.resolved and Core/Package.resolved record the same one.
         .package(url: "https://github.com/swiftlang/swift-markdown.git",
                  revision: "27b7fc1a19068bcea3d2072db0ce86360d1400ed")
     ],
