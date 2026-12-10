@@ -289,6 +289,40 @@ extension MacAppTests {
             }
         }
 
+        // MARK: Window frame
+
+        /// `sizeWindowInitially` ignores `setFrameAutosaveName`'s result. Were
+        /// the name refused for a second window while the first holds it, that
+        /// window would keep its collapsed init frame, hidden when it joins a
+        /// tab group but not when there is no host to join (every other reader
+        /// minimised). Measured: the second window takes the name and the
+        /// saved frame, so the result needs no handling; this holds that.
+        @Test("A second reader window starts at the saved frame too")
+        func secondWindowFrame() async throws {
+            try await withEnvironment { folder in
+                let saved = NSRect(x: 120, y: 80, width: 700, height: 600)
+                UserDefaults.standard.set("120 80 700 600 0 0 1440 900",
+                                          forKey: "NSWindow Frame ReaderWindow")
+                let urlA = folder.appendingPathComponent("Alpha.pdf")
+                let urlB = folder.appendingPathComponent("Beta.pdf")
+                try outlinedPDF(at: urlA)
+                try outlinedPDF(at: urlB)
+                let documentA = try GlassineDocument(contentsOf: urlA, ofType: UTType.pdf.identifier)
+                defer { documentA.close() }
+                documentA.makeWindowControllers()
+                documentA.showWindows()
+                let documentB = try GlassineDocument(contentsOf: urlB, ofType: UTType.pdf.identifier)
+                defer { documentB.close() }
+                documentB.makeWindowControllers()
+                let windowA = try #require(documentA.windowControllers.first?.window)
+                let windowB = try #require(documentB.windowControllers.first?.window)
+
+                #expect(windowB.frameAutosaveName == "ReaderWindow")
+                #expect(windowA.frame.size == saved.size)
+                #expect(windowB.frame.size == saved.size)
+            }
+        }
+
         // MARK: Find menu
 
         /// One page with a line of real text on it, so there is something to
