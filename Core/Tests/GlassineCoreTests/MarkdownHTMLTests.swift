@@ -435,6 +435,30 @@ struct MarkdownHTMLTests {
         #expect(html.contains("<p>After.</p>"))
     }
 
+    @Test("Inline attributes are refused wherever they nest",
+          arguments: [MarkdownHTML.Output.pdf, .preview])
+    func nestedInlineAttributes(output: MarkdownHTML.Output) {
+        // The visitors for links and images are the rewriters' own, and a
+        // heading's HTML is generated apart from the formatter: each is a
+        // place a child could slip past the default visit.
+        let payload = #"^[x](" ><meta http-equiv=refresh content=0;url=https://evil.example/><form action=https://evil.example/>)"#
+        let contexts = [
+            "![\(payload)](picture.png)",
+            "[\(payload)](https://example.com/)",
+            "# Heading \(payload)",
+            "| a |\n|---|\n| \(payload) |",
+            "> *\(payload)*",
+            "- **\(payload)**",
+            "Text[^1]\n\n[^1]: \(payload)",
+        ]
+        for markdown in contexts {
+            let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil, output: output).html
+            for tag in ["<meta", "<form", "data-attributes"] {
+                #expect(!html.contains(tag), "\(tag) from \(markdown): \(html)")
+            }
+        }
+    }
+
     private func nodeTypes(_ markup: Markup) -> [String] {
         [String(describing: type(of: markup))] + markup.children.flatMap { nodeTypes($0) }
     }
