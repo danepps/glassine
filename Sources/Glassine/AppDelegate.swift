@@ -126,9 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // not an Open panel: the reader's own files are more use than the file tree.
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
+    /// A minimised reader is not a visible window to AppKit, but it is a
+    /// document the reader has open: the Dock click is for bringing it back,
+    /// not for the Recents window.
     func applicationShouldHandleReopen(_ sender: NSApplication,
                                        hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { RecentsWindowController.shared.show() }
+        if !flag && !ReaderWindowController.anyWindowIsOpen { RecentsWindowController.shared.show() }
         return true
     }
 

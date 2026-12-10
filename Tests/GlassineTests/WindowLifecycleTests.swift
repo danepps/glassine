@@ -264,6 +264,31 @@ extension MacAppTests {
             }
         }
 
+        // MARK: Dock click
+
+        /// AppKit reports no visible windows when every reader is minimised.
+        /// Minimising here would animate into the Dock, so the reader stays on
+        /// screen and the flag is passed as AppKit would pass it then.
+        @Test("A Dock click with a reader still open does not bring up Recents")
+        func reopenWithReaderOpen() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Alpha.pdf")
+                try outlinedPDF(at: url)
+                let (document, _) = try open(url)
+                defer { document.close() }
+                let recents = RecentsWindowController.shared
+                recents.hide()
+                let delegate = AppDelegate(startingUpdater: false)
+
+                #expect(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
+                #expect(recents.window?.isVisible != true)
+
+                document.close()
+                #expect(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
+                #expect(recents.window?.isVisible == true, "with nothing open, Recents comes up")
+            }
+        }
+
         // MARK: Print and Export
 
         /// Holds every job, and drops a waiting one when another arrives with
