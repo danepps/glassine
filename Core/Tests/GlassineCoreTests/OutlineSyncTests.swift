@@ -95,6 +95,57 @@ struct OutlineSyncTests {
         #expect(index(page: 2, y: 1) == 3)
     }
 
+    @Test("index(atOrBefore:) picks the latest start when the outline is not in page order")
+    func indexAtOrBeforeOutOfOrder() {
+        // Chapters, then a group of figures that point back into them:
+        //   Ch1        page 0, top
+        //   Ch2        page 3, top
+        //   Ch3        page 6, top
+        //   Figures    page 1, top
+        //     Fig 1    page 1, top     (shares its group's start)
+        //     Fig 2    page 4, middle
+        let document = makeBlankPDF(pageCount: 8)
+        func node(_ label: String, page: Int, y: CGFloat) -> PDFOutline {
+            let outline = PDFOutline()
+            outline.label = label
+            outline.destination = PDFDestination(page: document.page(at: page)!,
+                                                 at: CGPoint(x: 0, y: y))
+            return outline
+        }
+        let root = PDFOutline()
+        root.insertChild(node("Ch1", page: 0, y: 780), at: 0)
+        root.insertChild(node("Ch2", page: 3, y: 780), at: 1)
+        root.insertChild(node("Ch3", page: 6, y: 780), at: 2)
+        let figures = node("Figures", page: 1, y: 780)
+        figures.insertChild(node("Fig 1", page: 1, y: 780), at: 0)
+        figures.insertChild(node("Fig 2", page: 4, y: 400), at: 1)
+        root.insertChild(figures, at: 3)
+        document.outlineRoot = root
+
+        let entries = OutlineSync.entries(of: document.outlineRoot, in: document)
+        #expect(entries.map { $0.node.label } == ["Ch1", "Ch2", "Ch3", "Figures", "Fig 1", "Fig 2"])
+        func label(page: Int, y: CGFloat) -> String? {
+            let here = OutlineSync.ordinal(of: document.page(at: page)!, y: y, in: document)!
+            let index = OutlineSync.index(atOrBefore: here, in: entries)
+            return index >= 0 ? entries[index].node.label : nil
+        }
+
+        // Deep in Ch3: Fig 2, later in the outline, started before Ch3 did.
+        #expect(label(page: 7, y: 100) == "Ch3")
+        #expect(label(page: 6, y: 780) == "Ch3")
+        // Below Fig 2 on its page, and before Ch3.
+        #expect(label(page: 4, y: 300) == "Fig 2")
+        #expect(label(page: 5, y: 300) == "Fig 2")
+        // Above Fig 2 on the same page: still Ch2.
+        #expect(label(page: 4, y: 500) == "Ch2")
+        #expect(label(page: 3, y: 780) == "Ch2")
+        // Page 1: the group and its first figure start together; the nested,
+        // later row wins the tie, as a child sharing its parent's start does.
+        #expect(label(page: 1, y: 780) == "Fig 1")
+        #expect(label(page: 2, y: 100) == "Fig 1")
+        #expect(label(page: 0, y: 100) == "Ch1")
+    }
+
     @Test("Nothing is selected above the first entry, or with no entries")
     func nothingSelected() {
         let document = makeBlankPDF(pageCount: 2)

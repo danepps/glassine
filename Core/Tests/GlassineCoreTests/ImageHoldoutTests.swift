@@ -156,6 +156,29 @@ struct ImageHoldoutTests {
         #expect(rects == [CGRect(x: 300, y: 400, width: 100, height: 100)])
     }
 
+    @Test("A placement whose matrix overflows to infinity or NaN is not a candidate")
+    func nonFinitePlacements() {
+        // PDF has no exponent syntax and the scanner caps a long run of digits
+        // well short of infinity, but a few cm operators multiply past it.
+        let big = "1" + String(repeating: "0", count: 60) + ".0"         // 1e60
+        let tiny = "0." + String(repeating: "0", count: 59) + "1"        // 1e-60
+        let scaleUp = String(repeating: "\(big) 0 0 \(big) 0 0 cm ", count: 5)   // 1e300
+        let contents = [
+            // a = d = inf
+            "q \(scaleUp)\(big) 0 0 \(big) 0 0 cm 100 0 0 100 0 0 cm /Im1 Do Q",
+            // a and d finite (1e240), tx = inf
+            "q \(scaleUp)\(tiny) 0 0 \(tiny) \(big) 0 cm 100 0 0 100 0 0 cm /Im1 Do Q",
+            // inf x 0 = NaN in a and d
+            "q \(scaleUp)\(big) 0 0 \(big) 0 0 cm 0 0 0 0 0 0 cm 100 0 0 100 0 0 cm /Im1 Do Q",
+        ]
+        for content in contents {
+            let rects = ImageHoldout.imagePlacements(
+                in: page(content: content + " q 30 0 0 30 400 400 cm /Im1 Do Q"))
+            // The ordinary placement after it is still found.
+            #expect(rects == [CGRect(x: 400, y: 400, width: 30, height: 30)], "\(content.prefix(60))")
+        }
+    }
+
     // MARK: Choosing candidates
 
     @Test("Strips that tile one photograph merge into one rectangle")

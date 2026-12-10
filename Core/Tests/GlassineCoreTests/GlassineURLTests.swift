@@ -34,6 +34,12 @@ struct GlassineURLTests {
     @Test func rejectsOthers() {
         #expect(parse("https:///Users/dan/x.md") == nil)
         #expect(parse("glassine://") == nil)
+        // The verb with nothing to open is not the file "/open".
+        #expect(parse("glassine://open") == nil)
+        #expect(parse("glassine://open?") == nil)
+        #expect(parse("glassine://open/") == nil)
+        #expect(parse("glassine://OPEN") == nil)
+        #expect(parse("glassine://open#top") == nil)
         #expect(parse("glassine://open?path=") == nil)
         #expect(parse("glassine://open?path=relative/x.md") == nil)
         #expect(parse("glassine://open?url=https://example.com/x.md") == nil)

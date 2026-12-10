@@ -48,14 +48,21 @@ public enum RecentsModel {
     /// Most recent first, each entry located: a moved file resolves through its
     /// bookmark and reads as itself rather than "Not found". This blocks on the
     /// file system, so a view uses `rows(completion:)` instead.
+    ///
+    /// One row per key: an older entry whose bookmark leads to a file that has
+    /// a newer entry of its own (renamed, then reopened) is dropped, as
+    /// `resolvedURL` drops it from the stored list. The views use the key as
+    /// the row's identity.
     public static func rows() -> [RecentRow] {
-        Prefs.recentDocuments.map { entry in
+        var seen = Set<String>()
+        return Prefs.recentDocuments.compactMap { entry in
             let resolved = Prefs.resolvedURL(for: entry)
-            return RecentRow(url: resolved ?? entry.url,
-                             key: resolved?.path ?? entry.path,
-                             lastOpened: entry.lastOpened,
-                             pageCount: entry.pageCount,
-                             isMissing: resolved == nil)
+            let row = RecentRow(url: resolved ?? entry.url,
+                                key: resolved?.path ?? entry.path,
+                                lastOpened: entry.lastOpened,
+                                pageCount: entry.pageCount,
+                                isMissing: resolved == nil)
+            return seen.insert(row.key).inserted ? row : nil
         }
     }
 

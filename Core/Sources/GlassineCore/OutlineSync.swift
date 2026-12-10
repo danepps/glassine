@@ -151,15 +151,21 @@ public enum OutlineSync {
         return nil
     }
 
-    /// The last entry, in pre-order, that starts at or before `here`; -1 when
-    /// none does (the reader is above the first chapter). Entries without a
-    /// destination are skipped, exactly as the sidebar skips a row it cannot
-    /// place.
+    /// The entry with the latest start at or before `here`; -1 when none does
+    /// (the reader is above the first chapter). The latest start, not the last
+    /// row: a PDF's outline need not be in page order (a "Figures" group after
+    /// the chapters points back into them). Of entries that start at the same
+    /// place, the later row in pre-order wins, so a section that shares its
+    /// chapter's first line is the one selected. Entries without a destination
+    /// are skipped, exactly as the sidebar skips a row it cannot place.
     public static func index(atOrBefore here: Ordinal, in entries: [OutlineEntry]) -> Int {
         var best = -1
+        var bestStart: Ordinal?
         for (row, entry) in entries.enumerated() {
-            guard let start = entry.ordinal else { continue }
-            if start <= here { best = row }
+            guard let start = entry.ordinal, start <= here else { continue }
+            if let bestStart, start < bestStart { continue }
+            best = row
+            bestStart = start
         }
         return best
     }
