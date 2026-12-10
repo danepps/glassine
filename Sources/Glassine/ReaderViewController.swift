@@ -210,9 +210,13 @@ final class ReaderPDFView: PDFView {
     /// address). PDFKit reads only to the end of the line, so the second kind
     /// is opened as the whole address under the press instead.
     fileprivate func pdfKitWillOpen(_ url: URL) {
+        // Consumed here: a link opened with no new press since (the context
+        // menu's Open Link, accessibility) must not be read as this one.
+        let press = lastPress
+        lastPress = nil
         // The second click of a double click: the first already opened it.
-        if let press = lastPress, press.clickCount > 1 { return }
-        if let press = lastPress, let whole = textLink(atViewPoint: press.point) {
+        if let press, press.clickCount > 1 { return }
+        if let press, let whole = textLink(atViewPoint: press.point) {
             follow(whole)
         } else {
             follow(url)
@@ -238,6 +242,8 @@ final class ReaderPDFView: PDFView {
         guard let url = pendingTextLink else { return }
         pendingTextLink = nil
         if recognizer.state == .ended, textLink(atViewPoint: recognizer.location(in: self)) == url {
+            // This press was the click's; PDFKit does not open it too.
+            lastPress = nil
             follow(url)
         }
     }

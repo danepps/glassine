@@ -312,6 +312,34 @@ final class TextLinkClickTests: XCTestCase {
         _ = harness.click(harness.point(turley, on: page), count: 1)
         XCTAssertEqual(opened.map(\.absoluteString), [TextLinkFixture.turley], "\(size) pt, Turley")
     }
+
+    /// A link PDFKit opens with no new press behind it (the context menu's
+    /// Open Link, accessibility) is the link it names, not whatever the last
+    /// click landed on.
+    func testALinkOpenedWithoutAPressIgnoresTheLastClick() throws {
+        let pdf = try TextLinkFixture.render(TextLinkFixture.plainMarkdown, size: 13)
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        let harness = ScanSelectionGestureTests.Harness(document: pdf, page: page)
+        defer { harness.close() }
+        var opened: [URL] = []
+        harness.view.openURL = { opened.append($0) }
+        let point = try XCTUnwrap(TextLinkFixture.linePoints(of: TextLinkFixture.huffpost, on: page).first)
+        let elsewhere = try XCTUnwrap(URL(string: "https://example.com/elsewhere"))
+        let delegate = try XCTUnwrap(harness.view.delegate)
+
+        _ = harness.click(harness.point(point, on: page), count: 1)
+        XCTAssertEqual(opened.map(\.absoluteString), [TextLinkFixture.huffpost])
+        opened.removeAll()
+        delegate.pdfViewWillClick?(onLink: harness.view, with: elsewhere)
+        XCTAssertEqual(opened, [elsewhere], "after a single click")
+
+        opened.removeAll()
+        _ = harness.click(harness.point(point, on: page), count: 2)
+        XCTAssertEqual(opened.map(\.absoluteString), [TextLinkFixture.huffpost])
+        opened.removeAll()
+        delegate.pdfViewWillClick?(onLink: harness.view, with: elsewhere)
+        XCTAssertEqual(opened, [elsewhere], "after a double click")
+    }
 }
 
 // MARK: - Gesture recognizers, not mouse overrides (XCTest)
