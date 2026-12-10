@@ -15,7 +15,7 @@ extension MacAppTests {
         /// Isolated defaults, the saved window frame put back, and every reader
         /// or Recents window that was already on screen kept out of tab-host
         /// selection for the length of `body`.
-        private func withEnvironment(_ body: (URL) throws -> Void) throws {
+        private func withEnvironment(_ body: (URL) async throws -> Void) async throws {
             let app = NSApplication.shared
             Prefs.flushRecentDocumentWrites()
             let priorWindows = Set(app.windows.map(ObjectIdentifier.init))
@@ -49,7 +49,7 @@ extension MacAppTests {
                 try? FileManager.default.removeItem(at: folder)
                 visibleWindows.reversed().forEach { $0.orderFront(nil) }
             }
-            try body(folder)
+            try await body(folder)
         }
 
         /// Three pages with a two-level outline: a chapter holding a section,
@@ -90,12 +90,12 @@ extension MacAppTests {
 
         /// Open `url` again the way Finder, Open Recent and the Recents picker
         /// do, and wait for the document controller's answer.
-        private func reopen(_ url: URL, expecting document: NSDocument) throws {
+        private func reopen(_ url: URL, expecting document: NSDocument) async throws {
             var reported: (NSDocument?, Bool)?
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) {
                 document, alreadyOpen, _ in reported = (document, alreadyOpen)
             }
-            spin(0.3)
+            try await spin(0.3)
             let (reopened, alreadyOpen) = try #require(reported)
             #expect(reopened === document && alreadyOpen)
         }
@@ -132,15 +132,17 @@ extension MacAppTests {
             return (sidebar, outline, chapter)
         }
 
-        private func spin(_ seconds: TimeInterval) {
-            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        /// Main-queue work the reader schedules runs only while the test is
+        /// suspended, not inside a nested run loop.
+        private func spin(_ seconds: TimeInterval) async throws {
+            try await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
         }
 
         // MARK: Opening a document that is already open
 
         @Test("Opening the frontmost document again keeps its sidebar and outline")
-        func reopenFrontmost() throws {
-            try withEnvironment { folder in
+        func reopenFrontmost() async throws {
+            try await withEnvironment { folder in
                 let url = folder.appendingPathComponent("Alpha.pdf")
                 try outlinedPDF(at: url)
                 let (document, reader) = try open(url)
@@ -148,7 +150,7 @@ extension MacAppTests {
                 settle(reader)
                 let folded = try foldFirstChapter(reader)
 
-                try reopen(url, expecting: document)
+                try await reopen(url, expecting: document)
 
                 #expect(!folded.sidebar.isCollapsed, "the sidebar stays open")
                 #expect(!folded.outline.isItemExpanded(folded.chapter), "the outline is not reloaded")
@@ -159,8 +161,8 @@ extension MacAppTests {
         /// collapses the sidebar in the test process, with or without a
         /// `showWindow`, so only the outline is checked here.)
         @Test("Opening a background tab again selects it in place, outline untouched")
-        func reopenBackgroundTab() throws {
-            try withEnvironment { folder in
+        func reopenBackgroundTab() async throws {
+            try await withEnvironment { folder in
                 let urlA = folder.appendingPathComponent("Alpha.pdf")
                 let urlB = folder.appendingPathComponent("Beta.pdf")
                 try outlinedPDF(at: urlA)
@@ -179,13 +181,86 @@ extension MacAppTests {
                 group.selectedWindow = windowA
                 let folded = try foldFirstChapter(readerA)
                 group.selectedWindow = windowB
-                spin(0.2)
+                try await spin(0.2)
 
-                try reopen(urlA, expecting: documentA)
+                try await reopen(urlA, expecting: documentA)
 
                 #expect(group.windows == [windowA, windowB], "the reopened tab stays where it was")
                 #expect(group.selectedWindow === windowA)
                 #expect(!folded.outline.isItemExpanded(folded.chapter), "the outline is not reloaded")
+            }
+        }
+
+        // MARK: Saving the reading position
+
+        /// One page as tall as a continuous Markdown render: scrolling it never
+        /// changes page.
+        private func tallPDF(at url: URL) throws {
+            let pdf = PDFDocument()
+            let page = PDFPage()
+            page.setBounds(CGRect(x: 0, y: 0, width: 612, height: 18_000), for: .mediaBox)
+            pdf.insert(page, at: 0)
+            try #require(pdf.dataRepresentation()).write(to: url)
+        }
+
+        /// Scroll the reader's clip view `distance` points down from the top.
+        private func scroll(_ reader: ReaderWindowController, by distance: CGFloat) throws {
+            let split = try split(of: reader)
+            let view = try #require(split.splitViewItems.last?.viewController as? ReaderViewController)
+            let documentView = try #require(view.pdfView.documentView)
+            let clip = try #require(documentView.enclosingScrollView?.contentView)
+            #expect(documentView.isFlipped)
+            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: documentView.bounds.minY + distance))
+            clip.enclosingScrollView?.reflectScrolledClipView(clip)
+        }
+
+        @Test("Scrolling within one page saves the reading position, throttled")
+        func scrollSavesPosition() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Tall.pdf")
+                try tallPDF(at: url)
+                let (document, reader) = try open(url)
+                defer { document.close() }
+                reader.positionSaveInterval = 0.2
+                try await spin(0.5)   // the restore pass, and the layout's own scrolls
+                let before = Prefs.lastPosition(for: url)?.y
+                #expect(before == nil || before! > 17_000)
+
+                try scroll(reader, by: 6_000)
+                try await spin(0.1)
+                #expect(Prefs.lastPosition(for: url)?.y == before, "not on every scroll tick")
+                try await spin(0.4)
+                let saved = try #require(Prefs.lastPosition(for: url))
+                #expect(saved.pageIndex == 0)
+                #expect(saved.y < 18_000 - 5_000 && saved.y > 18_000 - 7_000)
+            }
+        }
+
+        @Test("Quitting saves every open reader's position and finishes queued Recents writes")
+        func terminationSaves() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Tall.pdf")
+                try tallPDF(at: url)
+                let (document, reader) = try open(url)
+                defer { document.close() }
+                reader.positionSaveInterval = 60
+                try await spin(0.5)
+                try scroll(reader, by: 6_000)
+                try await spin(0.2)
+                #expect(Prefs.lastPosition(for: url) == nil)
+
+                final class Flag: @unchecked Sendable { var set = false }
+                let queued = Flag()
+                Prefs.performAfterRecentDocumentWrites {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    queued.set = true
+                }
+                AppDelegate(startingUpdater: false)
+                    .applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+
+                #expect(queued.set, "queued Recents writes have finished")
+                let saved = try #require(Prefs.lastPosition(for: url))
+                #expect(saved.y < 18_000 - 5_000 && saved.y > 18_000 - 7_000)
             }
         }
     }

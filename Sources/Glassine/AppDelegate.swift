@@ -100,6 +100,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        // AppKit closes the remaining windows after this, and each saves its
+        // place as it closes; saving here does not depend on that order.
+        for document in NSDocumentController.shared.documents {
+            for case let reader as ReaderWindowController in document.windowControllers {
+                reader.saveReadingPosition()
+            }
+        }
+        // Opens and Recents removals are written on a background queue, which
+        // the process would otherwise exit in the middle of.
+        Prefs.flushRecentDocumentWrites()
     }
 
     /// Quit review starts before any document closes, and a document with

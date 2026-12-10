@@ -648,7 +648,33 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.scrollRefreshPending = false
             if self.showsProgress { self.updateProgressLabel() }
             self.sidebarVC.syncSelection()
+            self.savePositionAfterScroll()
         }
+    }
+
+    /// The longest a scroll goes unsaved. A page change saves at once, but a
+    /// continuous Markdown document never changes page, so without this its
+    /// place was written only when the window closed, and a crash, force quit
+    /// or power loss lost it. A variable so tests can shorten it.
+    var positionSaveInterval: TimeInterval = 1
+    private var positionSavePending = false
+
+    /// At most one write per interval, taken at its end, so the last place a
+    /// scroll stopped is what is kept. `position.save` itself does nothing
+    /// until a restore has finished, or once the window has closed.
+    private func savePositionAfterScroll() {
+        guard !positionSavePending else { return }
+        positionSavePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + positionSaveInterval) { [weak self] in
+            guard let self else { return }
+            self.positionSavePending = false
+            self.position.save()
+        }
+    }
+
+    /// Save where the reader is now, for the app quitting.
+    func saveReadingPosition() {
+        position.saveOnClose()
     }
 
     /// Swap the label for the editable field, with the number (or the label
