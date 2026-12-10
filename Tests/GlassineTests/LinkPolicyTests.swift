@@ -41,6 +41,130 @@ final class LinkAnnotationClickTests: XCTestCase {
         XCTAssertEqual(record.opened.map(\.absoluteString), ["https://example.com/"],
                        "the unconfirmed smb link must not open")
     }
+
+    /// A page with words under each link, as a rendered document has: PDFKit
+    /// offers Open Link only on a link it can read text under.
+    private func linkedPage(_ targets: [String]) throws -> (PDFDocument, PDFPage) {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data))
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+        context.beginPDFPage(nil)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        for index in targets.indices {
+            NSAttributedString(string: "See the shared folder here", attributes: [.font: NSFont.systemFont(ofSize: 24)])
+                .draw(at: NSPoint(x: 80, y: 608 - CGFloat(index) * 100))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        context.endPDFPage()
+        context.closePDF()
+        let pdf = try XCTUnwrap(PDFDocument(data: data as Data))
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        for (index, target) in targets.enumerated() {
+            let link = PDFAnnotation(bounds: CGRect(x: 72, y: 600 - CGFloat(index) * 100, width: 300, height: 40),
+                                     forType: .link, withProperties: nil)
+            link.action = PDFActionURL(url: try XCTUnwrap(URL(string: target)))
+            page.addAnnotation(link)
+        }
+        return (pdf, page)
+    }
+
+    /// The menu a right click at this page point gets, asked of the view the
+    /// click lands on, as AppKit does.
+    private func contextMenu(_ harness: ScanSelectionGestureTests.Harness, at pagePoint: CGPoint,
+                             on page: PDFPage) throws -> NSMenu {
+        let windowPoint = harness.view.convert(harness.point(pagePoint, on: page), to: nil)
+        let content = try XCTUnwrap(harness.window.contentView)
+        let hit = try XCTUnwrap(content.hitTest(content.convert(windowPoint, from: nil)))
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: windowPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: harness.window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        return try XCTUnwrap(hit.menu(for: event))
+    }
+
+    private func allItems(_ menu: NSMenu) -> [NSMenuItem] {
+        menu.items.flatMap { [$0] + ($0.submenu.map(allItems) ?? []) }
+    }
+
+    /// Open Link in the context menu follows the policy like a click; Open
+    /// With, which hands the address to another app, is gone; Copy Link stays.
+    func testContextMenuLinkItemsGoThroughThePolicy() throws {
+        let (pdf, page) = try linkedPage(["smb://files.example.com/share", "file:///x/setup.command"])
+        let harness = ScanSelectionGestureTests.Harness(document: pdf, page: page)
+        defer { harness.close() }
+        let record = MacAppTests.LinkPolicyTests.Recorder(harness.view)
+        let pdfKitOpen = NSSelectorFromString(ReaderPDFView.pdfKitOpenLink)
+        for index in 0..<2 {
+            let menu = try contextMenu(harness, at: CGPoint(x: 222, y: 620 - CGFloat(index) * 100), on: page)
+            let items = allItems(menu)
+            XCTAssertFalse(items.contains { $0.action == pdfKitOpen }, "PDFKit's Open Link opens without the policy")
+            XCTAssertFalse(items.contains { $0.submenu != nil }, "no Open With, nor any other submenu, on a link")
+            XCTAssertFalse(items.contains { $0.representedObject is URL && $0.target !== harness.view },
+                           "every item carrying an address is the view's")
+            XCTAssertTrue(items.contains { $0.action == NSSelectorFromString("copyLink:") }, "Copy Link stays")
+            let open = try XCTUnwrap(items.first { $0.title == "Open Link" })
+            // Never invoke an item that would reach NSWorkspace for real.
+            guard open.target === harness.view, open.action != pdfKitOpen, let action = open.action else {
+                return XCTFail("Open Link is not routed through the view's policy")
+            }
+            XCTAssertTrue(harness.view.validateMenuItem(open))
+            NSApp.sendAction(action, to: open.target, from: open)
+        }
+        XCTAssertEqual(record.asked.map(\.absoluteString), ["smb://files.example.com/share"])
+        XCTAssertEqual(record.revealed, [URL(fileURLWithPath: "/x/setup.command")])
+        XCTAssertTrue(record.opened.isEmpty, "the unconfirmed smb link must not open")
+        XCTAssertTrue(record.documents.isEmpty)
+    }
+
+    /// The link items are found by PDFKit's action. If a later PDFKit stops
+    /// using it this fails, so the change is looked at; until then the safe
+    /// list in `routeLinkItems(in:link:)` still keeps its new items out.
+    func testPDFKitStillOffersItsLinkItemsAsExpected() throws {
+        let (pdf, page) = try linkedPage(["smb://files.example.com/share"])
+        let harness = ScanSelectionGestureTests.Harness(document: pdf, page: page)
+        defer { harness.close() }
+        let windowPoint = harness.view.convert(harness.point(CGPoint(x: 222, y: 620), on: page), to: nil)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: windowPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: harness.window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        // PDFView's own menu, without ours on top.
+        let selector = #selector(NSView.menu(for:))
+        typealias Build = @convention(c) (AnyObject, Selector, NSEvent) -> NSMenu?
+        let build = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(PDFView.self, selector)), to: Build.self)
+        let menu = try XCTUnwrap(build(harness.view, selector, event))
+        let open = allItems(menu).first { $0.action == NSSelectorFromString(ReaderPDFView.pdfKitOpenLink) }
+        XCTAssertEqual((open?.representedObject as? URL)?.absoluteString, "smb://files.example.com/share")
+        XCTAssertTrue(menu.items.contains { $0.submenu?.items.contains { $0.representedObject is URL } == true },
+                      "Open With, the submenu that is taken out")
+    }
+
+    /// An item PDFKit might add to a menu on a link one day, in a submenu or
+    /// not, is taken out unless it is on the safe list; ours goes in on top
+    /// when PDFKit's Open Link is not found.
+    func testUnknownItemsOnALinkAreRemoved() throws {
+        let view = ReaderPDFView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+        let record = MacAppTests.LinkPolicyTests.Recorder(view)
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Open Link Somewhere New", action: NSSelectorFromString("_openLinkSomewhere:"), keyEquivalent: "")
+        let share = menu.addItem(withTitle: "Share", action: nil, keyEquivalent: "")
+        share.submenu = NSMenu()
+        share.submenu?.addItem(withTitle: "Example App", action: NSSelectorFromString("invoke"), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Copy Link", action: NSSelectorFromString("copyLink:"), keyEquivalent: "")
+        menu.addItem(withTitle: "Zoom In", action: #selector(PDFView.zoomIn(_:)), keyEquivalent: "")
+        view.routeLinkItems(in: menu, link: URL(fileURLWithPath: "/x/setup.command"))
+        XCTAssertEqual(menu.items.map(\.title), ["Open Link", "", "Copy Link", "Zoom In"])
+        let open = menu.items[0]
+        NSApp.sendAction(try XCTUnwrap(open.action), to: open.target, from: open)
+        XCTAssertEqual(record.revealed, [URL(fileURLWithPath: "/x/setup.command")])
+
+        // A menu with nothing of a link in it is left alone.
+        let plain = NSMenu()
+        plain.addItem(withTitle: "Something New", action: NSSelectorFromString("_somethingNew:"), keyEquivalent: "")
+        view.routeLinkItems(in: plain, link: nil)
+        XCTAssertEqual(plain.items.map(\.title), ["Something New"])
+    }
 }
 
 extension MacAppTests {
