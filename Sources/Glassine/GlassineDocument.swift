@@ -690,9 +690,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
 
     /// The document an export or a print should use. Output is always
     /// paginated, so a continuous render is typeset a second time under its own
-    /// renderer key -- the document's own render is not superseded -- and given
+    /// renderer key, one per `purpose` -- the document's own render is not
+    /// superseded, and a print does not cancel a waiting export -- and given
     /// the same outline. Anything else is what is already on screen.
     func paginatedDocumentForOutput(
+        purpose: String = "export",
         _ completion: @escaping (Swift.Result<PDFDocument, Error>) -> Void
     ) {
         guard needsPaginatedOutput, let bodyHTML = content?.html else {
@@ -708,7 +710,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
                                      styling: styling.paginated)
         let outline = content?.headings ?? []
         let typesetter = markdownTypesetter ?? MarkdownRenderer.shared
-        typesetter.render(html: html, baseURL: fileURL, key: renderKey + ".export",
+        typesetter.render(html: html, baseURL: fileURL, key: renderKey + "." + purpose,
                           layout: .pages) { result in
             switch result {
             case .success(let rendered):

@@ -648,7 +648,33 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.scrollRefreshPending = false
             if self.showsProgress { self.updateProgressLabel() }
             self.sidebarVC.syncSelection()
+            self.savePositionAfterScroll()
         }
+    }
+
+    /// The longest a scroll goes unsaved. A page change saves at once, but a
+    /// continuous Markdown document never changes page, so without this its
+    /// place was written only when the window closed, and a crash, force quit
+    /// or power loss lost it. A variable so tests can shorten it.
+    var positionSaveInterval: TimeInterval = 1
+    private var positionSavePending = false
+
+    /// At most one write per interval, taken at its end, so the last place a
+    /// scroll stopped is what is kept. `position.save` itself does nothing
+    /// until a restore has finished, or once the window has closed.
+    private func savePositionAfterScroll() {
+        guard !positionSavePending else { return }
+        positionSavePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + positionSaveInterval) { [weak self] in
+            guard let self else { return }
+            self.positionSavePending = false
+            self.position.save()
+        }
+    }
+
+    /// Save where the reader is now, for the app quitting.
+    func saveReadingPosition() {
+        position.saveOnClose()
     }
 
     /// Swap the label for the editable field, with the number (or the label
@@ -1171,8 +1197,16 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Window / tabs
 
+    /// Set by the first `showWindow`. AppKit calls `showWindow` again every
+    /// time a document that is already open is opened again (Finder, Open
+    /// Recent, the Recents picker, a glassine: link), and the window's own
+    /// state cannot tell the two apart: a minimised window is not visible.
+    private var didShowOnce = false
+
     override func showWindow(_ sender: Any?) {
-        if let window, !window.isVisible {
+        let firstShow = !didShowOnce
+        didShowOnce = true
+        if firstShow, let window, !window.isVisible {
             // Front-to-back: adopt the frontmost existing reader window as tab host.
             let host = NSApp.orderedWindows.first {
                 $0 !== window && $0.isVisible && !$0.isMiniaturized
@@ -1191,6 +1225,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         RecentsWindowController.shared.hide()
         // Apply the appearance after joining the tab group.
         applyWindowAppearance()
+        // Opened again: bringing it forward is all. The rest would reload and
+        // re-expand the outline, take focus from the field the reader was
+        // typing in and restart Reader Mode's analysis.
+        guard firstShow else { return }
         window?.makeFirstResponder(pdfView)
         // A plain PDF is never installed through documentDidReplacePDF, so this
         // is the one chance to read its outline; a Markdown document has no PDF
@@ -1247,10 +1285,14 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             runPrintOperation(for: document)
             return
         }
-        glassineDocument.paginatedDocumentForOutput { [weak self] result in
+        glassineDocument.paginatedDocumentForOutput(purpose: "print") { [weak self] result in
             switch result {
             case .success(let document):
                 self?.runPrintOperation(for: document)
+            case .failure(MarkdownRenderError.superseded):
+                // Print was chosen again while this one waited to be typeset;
+                // the newer request opens the print panel.
+                break
             case .failure(let error):
                 self?.glassineDocument.presentError(error)
             }
@@ -1335,6 +1377,13 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             // In a continuous document this edits the progress percentage
             // instead, so the only thing that disables it is having no document.
             return pageCount > 0
+        case #selector(findNext(_:)), #selector(findPrevious(_:)):
+            // With neither matches nor a query, a step has nothing to do.
+            return !findController.matches.isEmpty
+                || !sidebarVC.searchResults.queryField.stringValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case #selector(useSelectionForFind(_:)):
+            return pdfView.currentSelection?.string?.isEmpty == false
         default:
             break
         }
