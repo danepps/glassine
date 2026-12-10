@@ -243,7 +243,15 @@ extension GlassineDocument {
 extension GlassineDocument {
     /// Signature fields can inherit /FT from a parent and need not have a
     /// visible widget. Inspect the form tree, not just PDFKit's page annotations.
-    static func containsSignatureFields(in document: PDFDocument) -> Bool {
+    ///
+    /// A field listed as a kid more than once is walked once: a hostile file
+    /// whose fields each name the next one twice would otherwise take 2^depth
+    /// visits and the open would never finish. CoreGraphics hands out one
+    /// dictionary per indirect object (checked on macOS 27.2), so its address
+    /// identifies the field; the budget bounds the walk if it ever does not.
+    /// A cycle, a tree deeper than 64, or one with more than `fieldBudget`
+    /// fields is treated as signed: unsafe to rewrite, so read-only.
+    static func containsSignatureFields(in document: PDFDocument, fieldBudget: Int = 50_000) -> Bool {
         guard let catalog = document.documentRef?.catalog else { return false }
         var form: CGPDFDictionaryRef?
         var permissions: CGPDFDictionaryRef?
@@ -251,18 +259,26 @@ extension GlassineDocument {
         guard CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form else { return false }
         var signatureFlags: CGPDFInteger = 0
         if CGPDFDictionaryGetInteger(form, "SigFlags", &signatureFlags), signatureFlags != 0 { return true }
+        var walked = Set<CGPDFDictionaryRef>()
+        var path = Set<CGPDFDictionaryRef>()
         func containsSignature(_ fields: CGPDFArrayRef, depth: Int) -> Bool {
             // Malformed/cyclic form trees are also unsafe to rewrite.
             guard depth < 64 else { return true }
             for index in 0..<CGPDFArrayGetCount(fields) {
                 var field: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(fields, index, &field), let field else { continue }
+                if path.contains(field) { return true }
+                guard walked.insert(field).inserted else { continue }
+                if walked.count > fieldBudget { return true }
                 var type: UnsafePointer<CChar>?
                 if CGPDFDictionaryGetName(field, "FT", &type), let type,
                    String(cString: type) == "Sig" { return true }
                 var children: CGPDFArrayRef?
-                if CGPDFDictionaryGetArray(field, "Kids", &children), let children,
-                   containsSignature(children, depth: depth + 1) { return true }
+                if CGPDFDictionaryGetArray(field, "Kids", &children), let children {
+                    path.insert(field)
+                    defer { path.remove(field) }
+                    if containsSignature(children, depth: depth + 1) { return true }
+                }
             }
             return false
         }

@@ -652,6 +652,56 @@ extension MacAppTests {
             #expect(try Data(contentsOf: url) == bytes)
         }
 
+        /// A one-page PDF whose form's /Fields is `[4 0 R]`, with `fields` as
+        /// objects 4, 5, ...
+        private static func formPDF(fields: [String]) throws -> PDFDocument {
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+                "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
+            ] + fields
+            var bytes = Data("%PDF-1.7\n".utf8)
+            var offsets: [Int] = []
+            for (index, object) in objects.enumerated() {
+                offsets.append(bytes.count)
+                bytes.append(Data("\(index + 1) 0 obj\n\(object)\nendobj\n".utf8))
+            }
+            let xref = bytes.count
+            bytes.append(Data("xref\n0 \(objects.count + 1)\n0000000000 65535 f \n".utf8))
+            for offset in offsets { bytes.append(Data(String(format: "%010d 00000 n \n", offset).utf8)) }
+            bytes.append(Data("trailer\n<< /Size \(objects.count + 1) /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+            return try #require(PDFDocument(data: bytes))
+        }
+
+        /// `levels` fields, each listing the next one twice as its kids: a
+        /// naive walk visits 2^levels nodes.
+        private static func sharedKidsPDF(levels: Int, leaf: String) throws -> PDFDocument {
+            let chain = (0..<levels).map { level in
+                "<< /T (f\(level)) /Kids [\(level + 5) 0 R \(level + 5) 0 R] >>"
+            }
+            return try formPDF(fields: chain + [leaf])
+        }
+
+        @Test("A form tree that shares its kids is walked once per field")
+        func sharedKidsFormTree() throws {
+            let start = Date()
+            #expect(!GlassineDocument.containsSignatureFields(
+                in: try Self.sharedKidsPDF(levels: 40, leaf: "<< /T (leaf) /FT /Tx >>")))
+            #expect(GlassineDocument.containsSignatureFields(
+                in: try Self.sharedKidsPDF(levels: 40, leaf: "<< /T (leaf) /FT /Sig >>")))
+            #expect(Date().timeIntervalSince(start) < 2)
+        }
+
+        @Test("A cyclic form tree, or one past the field budget, is treated as signed")
+        func unsafeFormTrees() throws {
+            let cycle = try Self.formPDF(fields: ["<< /T (a) /Kids [5 0 R] >>", "<< /T (b) /Kids [4 0 R] >>"])
+            #expect(GlassineDocument.containsSignatureFields(in: cycle))
+            let wide = try Self.formPDF(fields: ["<< /T (root) /Kids [\((5...14).map { "\($0) 0 R" }.joined(separator: " "))] >>"]
+                + (0..<10).map { "<< /T (k\($0)) /FT /Tx >>" })
+            #expect(!GlassineDocument.containsSignatureFields(in: wide))
+            #expect(GlassineDocument.containsSignatureFields(in: wide, fieldBudget: 5))
+        }
+
         @Test("Highlight notes save as comments and undo without changing the quoted passage")
         func notePersistence() async throws {
             let (doc, folder) = try fixture()

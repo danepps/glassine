@@ -134,9 +134,40 @@ final class ReaderPDFView: PDFView {
         if recognizer.state == .ended { turnPage(turn) }
     }
 
-    /// How an address is opened. A seam for tests, which must never launch a
-    /// browser.
+    /// How an address is opened once `LinkPolicy` allows it. A seam for tests,
+    /// which must never launch a browser.
     var openURL: (URL) -> Void = { _ = NSWorkspace.shared.open($0) }
+
+    /// How a linked PDF or Markdown file is opened in Glassine. A seam for tests.
+    var openDocument: (URL) -> Void = { url in
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+            if let error { NSApp.presentError(error) }
+        }
+    }
+
+    /// How a linked file Glassine does not read is shown instead of opened.
+    /// A seam for tests.
+    var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+
+    /// Asks whether to open a link of another kind. A seam for tests, which
+    /// must never show an alert.
+    var confirmOpen: (URL, NSWindow?, @escaping (Bool) -> Void) -> Void = { url, window, completion in
+        MainActor.assumeIsolated { LinkPolicy.confirmOpening(url, in: window, completion: completion) }
+    }
+
+    /// Every link the reader clicks ends here, whoever read it.
+    func follow(_ url: URL) {
+        switch LinkPolicy.action(for: url, document: highlightDocument?.fileURL) {
+        case .open(let url): openURL(url)
+        case .openInGlassine(let file): openDocument(file)
+        case .revealInFinder(let file): revealInFinder(file)
+        case .confirm(let url):
+            confirmOpen(url, window) { [weak self] confirmed in
+                if confirmed { self?.openURL(url) }
+            }
+        case .ignore: break
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -179,12 +210,16 @@ final class ReaderPDFView: PDFView {
     /// address). PDFKit reads only to the end of the line, so the second kind
     /// is opened as the whole address under the press instead.
     fileprivate func pdfKitWillOpen(_ url: URL) {
+        // Consumed here: a link opened with no new press since (the context
+        // menu's Open Link, accessibility) must not be read as this one.
+        let press = lastPress
+        lastPress = nil
         // The second click of a double click: the first already opened it.
-        if let press = lastPress, press.clickCount > 1 { return }
-        if let press = lastPress, let whole = textLink(atViewPoint: press.point) {
-            openURL(whole)
+        if let press, press.clickCount > 1 { return }
+        if let press, let whole = textLink(atViewPoint: press.point) {
+            follow(whole)
         } else {
-            openURL(url)
+            follow(url)
         }
     }
 
@@ -207,7 +242,9 @@ final class ReaderPDFView: PDFView {
         guard let url = pendingTextLink else { return }
         pendingTextLink = nil
         if recognizer.state == .ended, textLink(atViewPoint: recognizer.location(in: self)) == url {
-            openURL(url)
+            // This press was the click's; PDFKit does not open it too.
+            lastPress = nil
+            follow(url)
         }
     }
 
@@ -520,6 +557,12 @@ private final class TextLinkClickFilter: NSObject, NSGestureRecognizerDelegate, 
 
     func pdfViewWillClick(onLink sender: PDFView, with url: URL) {
         view?.pdfKitWillOpen(url)
+    }
+
+    /// A link into another file (a remote go-to), under the same policy: a
+    /// PDF opens in Glassine at its first page, any other file is only shown.
+    func pdfViewOpenPDF(_ sender: PDFView, forRemoteGoToAction action: PDFActionRemoteGoTo) {
+        view?.follow(action.url)
     }
 
     /// Mouse input. Also asked about scroll and magnify events, which are
