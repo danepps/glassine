@@ -335,7 +335,10 @@ public enum MarkdownHTML {
     /// content filter as well, which sees what the sanitiser left: forbidden
     /// elements are already gone, so the filter has only passive HTML to show
     /// as text, and destinations already have `"` as `%22`.
-    private static func sanitised(_ document: Document, output: Output) -> Document {
+    ///
+    /// Internal rather than private so a test can hand it node types the
+    /// pipeline's own parse never produces.
+    static func sanitised(_ document: Document, output: Output) -> Document {
         var sanitiser = Sanitiser()
         let clean = (sanitiser.visit(document) as? Document) ?? document
         guard output == .preview else { return clean }
@@ -345,6 +348,11 @@ public enum MarkdownHTML {
 
     /// Wrap a formatted body in the full page: charset, CSP, and the stylesheet
     /// for the current styling.
+    ///
+    /// `base-uri` and `form-action` do not fall back to `default-src`, so they
+    /// are spelled out: a backstop for the sanitiser in Quick Look, whose web
+    /// view has no navigation policy of Glassine's to refuse a form or a
+    /// re-pointed link.
     ///
     /// `platformCSS` is an optional **third** layer, emitted after the style
     /// layer, for corrections a platform's *display* pipeline forces on the
@@ -371,7 +379,8 @@ public enum MarkdownHTML {
         <html><head>
         <meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" \
-        content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+        content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; \
+        base-uri 'none'; form-action 'none'">
         <title>\(escape(title))</title>
         <style>\(baseStyle(styling))</style>
         <style>\(styling.css)</style>\(platformLayer)
@@ -624,35 +633,24 @@ public enum MarkdownHTML {
     ///
     /// Two smaller things, for correctness rather than safety: a link to the
     /// renderer's private `glassine-outline://` scheme would move a bookmark
-    /// (`applyOutline` reads those annotations back), so it becomes plain text;
-    /// and the formatter writes link and image attributes unescaped, so a `"`
-    /// in a destination, source, title or code-fence language is neutralised
-    /// here, where the tree still knows which string is which.
+    /// (`applyOutline` reads those annotations back), so it becomes plain text,
+    /// and a raw-HTML tag that names the scheme is cut out; and the formatter
+    /// writes link and image attributes unescaped, so a `"` in a destination,
+    /// source, title or code-fence language is neutralised here, where the
+    /// tree still knows which string is which.
+    ///
+    /// Node types it does not know are not passed through: see
+    /// `failClosedVisit`.
     private struct Sanitiser: MarkupRewriter {
 
-        private static let forbiddenElements: NSRegularExpression = {
-            // Void elements: the tag alone. Container elements: through their
-            // closing tag, or to the end of the node if it never closes.
-            let pattern = #"<\s*(meta|link|base)\b[^>]*>"#
-                + #"|<\s*(script|iframe|object|embed)\b[^>]*>(?:.*?<\s*/\s*\2\s*>|.*)"#
-            return try! NSRegularExpression(
-                pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators])
-        }()
-
-        private static func stripped(_ raw: String) -> String? {
-            let range = NSRange(raw.startIndex..., in: raw)
-            guard Self.forbiddenElements.firstMatch(in: raw, range: range) != nil else { return raw }
-            let cleaned = Self.forbiddenElements.stringByReplacingMatches(
-                in: raw, range: range, withTemplate: "")
-            return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : cleaned
-        }
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { failClosedVisit(markup) }
 
         mutating func visitHTMLBlock(_ html: HTMLBlock) -> Markup? {
-            Self.stripped(html.rawHTML).map { HTMLBlock($0) }
+            RawHTMLScanner.stripped(html.rawHTML).map { HTMLBlock($0) }
         }
 
         mutating func visitInlineHTML(_ inlineHTML: InlineHTML) -> Markup? {
-            Self.stripped(inlineHTML.rawHTML).map { InlineHTML($0) }
+            RawHTMLScanner.stripped(inlineHTML.rawHTML).map { InlineHTML($0) }
         }
 
         mutating func visitLink(_ link: Link) -> Markup? {
@@ -694,6 +692,10 @@ public enum MarkdownHTML {
     /// Code-fence languages are left to the sanitiser, which already reduces
     /// them to characters that are safe in a class attribute.
     private struct PreviewContentFilter: MarkupRewriter {
+        /// The sanitiser has already removed every node type it does not
+        /// know; this one refuses them too, so it is safe on its own.
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { failClosedVisit(markup) }
+
         mutating func visitHTMLBlock(_ block: HTMLBlock) -> Markup? {
             let raw = block.rawHTML.trimmingCharacters(in: .whitespacesAndNewlines)
             if raw.hasPrefix("<!--"), raw.hasSuffix("-->") { return nil }
@@ -759,6 +761,221 @@ public enum MarkdownHTML {
                 return Text("[\(label)]")
             }
             return InlineHTML("<img src=\"\(escape(source))\" alt=\"\(escape(label))\" />")
+        }
+    }
+
+    /// The node types the two rewriters above let through: those whose HTML
+    /// `HTMLFormatter` escapes, and those they rewrite themselves (raw HTML,
+    /// links, images, code blocks). Everything else -- `^[text](attributes)`,
+    /// which cmark parses with no extension and the formatter writes into a
+    /// span with only `"` changed; symbol links, whose destination it writes
+    /// raw; block directives, Doxygen commands, custom nodes, and whatever a
+    /// later swift-markdown adds -- is refused rather than trusted.
+    ///
+    /// `BlockQuote` is safe only because the formatter is never given
+    /// `.parseAsides`, which would write the aside's kind unescaped.
+    fileprivate static func passesThrough(_ markup: Markup) -> Bool {
+        switch markup {
+        case is Document, is Paragraph, is Heading, is BlockQuote, is ThematicBreak,
+             is ListItem, is OrderedList, is UnorderedList,
+             is Table, is Table.Head, is Table.Body, is Table.Row, is Table.Cell,
+             is CodeBlock, is HTMLBlock,
+             is Text, is Emphasis, is Strong, is Strikethrough, is InlineCode, is InlineHTML,
+             is LineBreak, is SoftBreak, is Link, is Image:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Raw HTML with the forbidden elements cut out (see `Sanitiser`), in one
+    /// linear pass over the bytes. Every delimiter it looks for is ASCII, so
+    /// cutting at them never splits a UTF-8 sequence.
+    ///
+    /// A tag runs from a `<` to the first `>` after it, or to the end of the
+    /// node if there is none, and is forbidden if *any* `<` inside it starts a
+    /// forbidden name. Removing whole tags this way is what keeps the pieces
+    /// around a removed one from joining into a new one: `<me<link>ta …>` is
+    /// one tag, `<me<link>`, and goes as a whole, leaving `ta …>` as text. A
+    /// browser reads that input the same way (a tag named `me<link`), so
+    /// nothing it would have shown as markup is lost.
+    ///
+    /// A forbidden tag with no `>` takes the rest of the node with it;
+    /// otherwise the browser would close it with the `>` of whatever markup
+    /// follows the node.
+    enum RawHTMLScanner {
+        /// Void elements: the tag alone.
+        private static let voidNames = ["meta", "link", "base"].map { Array($0.utf8) }
+        /// Container elements: through their closing tag, or to the end of
+        /// the node if it never closes.
+        private static let containerNames = ["script", "iframe", "object", "embed"].map { Array($0.utf8) }
+
+        private static let lt = UInt8(ascii: "<"), gt = UInt8(ascii: ">")
+
+        /// `raw` as it is when nothing is removed, nil when nothing but
+        /// whitespace is left.
+        static func stripped(_ raw: String) -> String? {
+            let bytes = Array(raw.utf8)
+            var kept: [UInt8] = []
+            var removedAny = false
+            var copied = 0
+            var index = 0
+            while let open = bytes[index...].firstIndex(of: lt) {
+                let end = bytes[(open + 1)...].firstIndex(of: gt).map { $0 + 1 } ?? bytes.count
+                var cut: Int?
+                if let element = forbiddenElement(in: bytes, from: open, to: end) {
+                    cut = element.container
+                        ? closingTagEnd(of: element.name, in: bytes, from: end) ?? bytes.count
+                        : end
+                } else if namesOutlineScheme(bytes[open..<end]) {
+                    cut = end
+                }
+                if let cut {
+                    kept.append(contentsOf: bytes[copied..<open])
+                    copied = cut
+                    removedAny = true
+                }
+                index = cut ?? end
+            }
+            guard removedAny else { return raw }
+            kept.append(contentsOf: bytes[copied...])
+            let cleaned = String(decoding: kept, as: UTF8.self)
+            return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : cleaned
+        }
+
+        /// The first forbidden element started by a `<` in `bytes[start..<end]`.
+        /// Whitespace between the `<` and the name is allowed, as it always
+        /// was here, though a browser would not read that as a tag; the name
+        /// must end at a byte that is not part of a word, like the `\b` of
+        /// the expression this replaced (so `<metadata>` and `<links/>` pass).
+        /// Closing tags are left alone: inert, and the preview filter looks
+        /// for them.
+        private static func forbiddenElement(in bytes: [UInt8], from start: Int,
+                                             to end: Int) -> (name: [UInt8], container: Bool)? {
+            for position in start..<end where bytes[position] == lt {
+                var cursor = position + 1
+                while cursor < end, isSpace(bytes[cursor]) { cursor += 1 }
+                for (names, container) in [(voidNames, false), (containerNames, true)] {
+                    for name in names where hasName(name, in: bytes, at: cursor) {
+                        let after = cursor + name.count
+                        if after == bytes.count || !isWordByte(bytes[after]) {
+                            return (name, container)
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+
+        /// Just past the first `</name>` at or after `start` (whitespace
+        /// allowed around the slash and before the `>`), or nil.
+        private static func closingTagEnd(of name: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
+            var index = start
+            while index < bytes.count, let open = bytes[index...].firstIndex(of: lt) {
+                var cursor = open + 1
+                while cursor < bytes.count, isSpace(bytes[cursor]) { cursor += 1 }
+                index = cursor
+                guard cursor < bytes.count, bytes[cursor] == UInt8(ascii: "/") else { continue }
+                cursor += 1
+                while cursor < bytes.count, isSpace(bytes[cursor]) { cursor += 1 }
+                guard hasName(name, in: bytes, at: cursor) else { continue }
+                cursor += name.count
+                while cursor < bytes.count, isSpace(bytes[cursor]) { cursor += 1 }
+                if cursor < bytes.count, bytes[cursor] == gt { return cursor + 1 }
+            }
+            return nil
+        }
+
+        private static func hasName(_ name: [UInt8], in bytes: [UInt8], at index: Int) -> Bool {
+            guard index + name.count <= bytes.count else { return false }
+            for offset in 0..<name.count where bytes[index + offset] | 0x20 != name[offset] {
+                return false
+            }
+            return true
+        }
+
+        private static func isSpace(_ byte: UInt8) -> Bool {
+            byte == 0x20 || (0x09...0x0D).contains(byte)
+        }
+
+        /// A byte of a non-ASCII character counts as part of a word: a
+        /// browser would keep it in the tag name.
+        private static func isWordByte(_ byte: UInt8) -> Bool {
+            byte >= 0x80 || byte == UInt8(ascii: "_")
+                || (0x30...0x39).contains(byte) || (0x61...0x7A).contains(byte | 0x20)
+        }
+
+        // MARK: The outline scheme
+
+        private static let outlineScheme = Array("glassine-outline:".utf8)
+
+        /// Whether a tag names the private outline scheme anywhere, read the
+        /// way a browser reads an attribute value: character references
+        /// decoded, tabs and line breaks dropped (a URL parser drops them),
+        /// letters in either case. Any attribute counts, which is more than
+        /// needs to go and harmless.
+        private static func namesOutlineScheme(_ tag: ArraySlice<UInt8>) -> Bool {
+            var decoded: [UInt8] = []
+            decoded.reserveCapacity(tag.count)
+            var index = tag.startIndex
+            while index < tag.endIndex {
+                var byte = tag[index]
+                index += 1
+                if byte == UInt8(ascii: "&"), let reference = characterReference(in: tag, at: index) {
+                    // Only ASCII can spell the scheme; anything else just
+                    // has to break a match.
+                    byte = reference.scalar.isASCII ? UInt8(reference.scalar.value) : 0x80
+                    index = reference.next
+                }
+                if byte == 0x09 || byte == 0x0A || byte == 0x0D { continue }
+                decoded.append((0x41...0x5A).contains(byte) ? byte | 0x20 : byte)
+            }
+            guard decoded.count >= outlineScheme.count else { return false }
+            for start in 0...(decoded.count - outlineScheme.count)
+            where decoded[start..<start + outlineScheme.count].elementsEqual(outlineScheme) {
+                return true
+            }
+            return false
+        }
+
+        /// The character reference whose body starts at `index`, just past
+        /// the `&`: numeric, with or without its `;`, or one of the few named
+        /// ones that spell an ASCII character of the scheme or one a URL
+        /// parser drops. Anything else leaves the `&` as a literal.
+        private static func characterReference(in tag: ArraySlice<UInt8>,
+                                               at index: Int) -> (scalar: Unicode.Scalar, next: Int)? {
+            guard index < tag.endIndex else { return nil }
+            if tag[index] == UInt8(ascii: "#") {
+                var cursor = index + 1
+                let hex = cursor < tag.endIndex && tag[cursor] | 0x20 == UInt8(ascii: "x")
+                if hex { cursor += 1 }
+                var value: UInt32 = 0
+                let digitsStart = cursor
+                while cursor < tag.endIndex, let digit = digitValue(tag[cursor], hex: hex) {
+                    value = min(value * (hex ? 16 : 10) + digit, 0x110000)
+                    cursor += 1
+                }
+                guard cursor > digitsStart else { return nil }
+                if cursor < tag.endIndex, tag[cursor] == UInt8(ascii: ";") { cursor += 1 }
+                return (Unicode.Scalar(value) ?? "\u{FFFD}", cursor)
+            }
+            for (name, scalar) in [("colon;", ":"), ("Tab;", "\t"), ("NewLine;", "\n")] as [(String, Unicode.Scalar)] {
+                let spelled = Array(name.utf8)
+                if index + spelled.count <= tag.endIndex,
+                   tag[index..<index + spelled.count].elementsEqual(spelled) {
+                    return (scalar, index + spelled.count)
+                }
+            }
+            return nil
+        }
+
+        private static func digitValue(_ byte: UInt8, hex: Bool) -> UInt32? {
+            switch byte {
+            case 0x30...0x39: return UInt32(byte - 0x30)
+            case 0x61...0x66 where hex: return UInt32(byte - 0x61 + 10)
+            case 0x41...0x46 where hex: return UInt32(byte - 0x41 + 10)
+            default: return nil
+            }
         }
     }
 
@@ -1116,4 +1333,37 @@ public enum MarkdownHTML {
       color: var(--text);
     }
     """
+}
+
+private extension MarkupRewriter {
+    /// `defaultVisit` for the `Sanitiser` and the `PreviewContentFilter`:
+    /// a node type not in `MarkdownHTML.passesThrough` never reaches the
+    /// formatter. One that wraps other nodes is replaced by what it wraps,
+    /// so `^[text](attributes)` keeps its text, formatting and all; an inline
+    /// leaf by its plain text, which the formatter escapes; a block leaf by
+    /// nothing.
+    ///
+    /// The replacing has to happen a level up, where a parent rebuilds its
+    /// children, because a rewriter maps one node to one node.
+    mutating func failClosedVisit(_ markup: Markup) -> Markup? {
+        guard MarkdownHTML.passesThrough(markup) else {
+            // Reached only for an unknown node visited directly, not as a child.
+            return (markup as? InlineMarkup).map { Text($0.plainText) }
+        }
+        return markup.withUncheckedChildren(failClosedChildren(of: markup))
+    }
+
+    private mutating func failClosedChildren(of markup: Markup) -> [Markup] {
+        var children: [Markup] = []
+        for child in markup.children {
+            if MarkdownHTML.passesThrough(child) {
+                if let rewritten = visit(child) { children.append(rewritten) }
+            } else if child.childCount > 0 {
+                children.append(contentsOf: failClosedChildren(of: child))
+            } else if let inline = child as? InlineMarkup, !inline.plainText.isEmpty {
+                children.append(Text(inline.plainText))
+            }
+        }
+        return children
+    }
 }

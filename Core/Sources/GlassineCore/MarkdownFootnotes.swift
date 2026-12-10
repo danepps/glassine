@@ -150,7 +150,9 @@ enum MarkdownFootnotes {
     }
 
     /// `[^label]: rest`, with up to three spaces of indent. The label may not
-    /// contain whitespace or `]`.
+    /// contain whitespace or a bracket, as in GFM, where it follows the rules
+    /// for a link label; `Referencer` stops at a `[` too, so a definition is
+    /// never kept that no reference could name.
     private static func definitionStart(_ line: String) -> (label: String, rest: String)? {
         var rest = Substring(line)
         var indent = 0
@@ -163,7 +165,7 @@ enum MarkdownFootnotes {
         guard let end = rest.firstIndex(of: "]") else { return nil }
         let label = rest[rest.startIndex..<end]
         guard !label.isEmpty,
-              !label.contains(where: { $0 == " " || $0 == "\t" }) else { return nil }
+              !label.contains(where: { $0 == " " || $0 == "\t" || $0 == "[" }) else { return nil }
         rest = rest[rest.index(after: end)...]
         guard rest.hasPrefix(":") else { return nil }
         rest = rest.dropFirst()
@@ -195,6 +197,10 @@ enum MarkdownFootnotes {
             guard let first = rest.first, first == "`" || first == "~" else { return nil }
             let run = rest.prefix { $0 == first }
             guard run.count >= 3 else { return nil }
+            // A backtick fence's info string cannot contain a backtick
+            // (CommonMark), so "```inline``` text" is a paragraph with a code
+            // span in it, not a fence that runs to the end of the file.
+            if first == "`", rest.dropFirst(run.count).contains("`") { return nil }
             marker = first
             length = run.count
         }
@@ -309,6 +315,10 @@ enum MarkdownFootnotes {
 
         /// `[^label]` starting at `index`, if it is one and the label is
         /// defined.
+        ///
+        /// The label stops at the next `[` as well as at whitespace: a label
+        /// cannot contain one (see `definitionStart`), and without that stop
+        /// a long run of `[^a[^a…` was scanned to its end from every `[`.
         private func reference(in string: String,
                                from index: String.Index) -> (label: String, end: String.Index)? {
             let afterBracket = string.index(after: index)
@@ -321,7 +331,7 @@ enum MarkdownFootnotes {
                     guard !label.isEmpty, slugs[label] != nil else { return nil }
                     return (label, string.index(after: cursor))
                 }
-                guard !character.isWhitespace else { return nil }
+                guard !character.isWhitespace, character != "[" else { return nil }
                 label.append(character)
                 cursor = string.index(after: cursor)
             }
