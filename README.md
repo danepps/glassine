@@ -312,6 +312,13 @@ web view is printed to a temporary PDF with `NSPrintOperation`, and that
 view; WebKit is only the typesetter, and it is what gives us real page breaks,
 selectable text, and clickable link annotations.
 
+Clicking a link, in a PDF or a rendered Markdown file, follows one rule. Web
+and mail links open as usual. A link to a PDF or Markdown file opens in
+Glassine. A link to any other file is shown in the Finder and never opened, so
+a document cannot run a script with one click. Any other kind of address (a
+file server, another app's scheme) asks first. The context menu's Open Link
+follows the same rule.
+
 Two details matter. The print has to run through
 `runModal(for:delegate:didRun:contextInfo:)` with `canSpawnSeparateThread` set:
 WebKit computes its page range only on a secondary print thread, and
