@@ -2,14 +2,26 @@
 # Cut a Glassine release: bump the version, build + notarize, zip, update the
 # Sparkle appcast, commit, tag, push, and publish a GitHub release.
 #
-# Usage: ./release.sh <version> [release notes]
+# Usage: ./release.sh <version> [release notes] [--check]
 #        ./release.sh --check
 #   ./release.sh 1.0.1
 #   ./release.sh 1.0.1 "Fixes the sidebar collapsing when a tab is added."
-#   ./release.sh --check      # preflight only: never builds, tags, or publishes
+#   ./release.sh --check        # preflight only: never builds, tags, or publishes
+#   ./release.sh 1.0.1 --check  # the same, plus the checks on that version
 #
-# There is no other dry run. Any real-looking version goes all the way to a
-# public release once the secrets are present (9.9.9 did, once).
+# --check is honoured in any position and always means preflight only, version
+# or not. Any other argument that starts with `-` is refused, so a mistyped
+# option stops the script instead of becoming the release notes. (Until
+# 2026-12, --check counted only as the first argument, and `1.0.1 --check`
+# would have published 1.0.1 with "--check" as its notes.) Release notes cannot
+# start with `-`.
+#
+# There is no other dry run. Any real-looking version without --check goes all
+# the way to a public release once the secrets are present (9.9.9 did, once).
+#
+# Before anything is bumped or built, the release runs the GlassineCore tests
+# (`swift test --package-path Core`) and stops if they fail. --check does not
+# run them: it checks the branch and the credentials, and stays quick.
 #
 # Needs, all on this Mac's login keychain: the Developer ID Application
 # certificate, the "notary" notarytool profile, and the Sparkle EdDSA private
@@ -19,20 +31,48 @@ set -euo pipefail
 ROOT="${0:A:h}"
 REPO="danepps/glassine"
 
+# --- Arguments -----------------------------------------------------------
+# Parsed before anything else runs, with no external command. --check counts
+# wherever it appears; everything after this tests CHECK_ONLY, not $1.
+SCRIPT_NAME="${0:t}"   # inside a function zsh's $0 is the function's name
+usage() {
+  echo "usage: $SCRIPT_NAME <version> [release notes] [--check]   or   $SCRIPT_NAME --check" >&2
+}
 CHECK_ONLY=0
-VERSION="${1:-}"
-if [[ "$VERSION" == --check ]]; then
-  CHECK_ONLY=1
-  VERSION=0.0.1   # placeholder that passes the format check; never used
-elif [[ -z "$VERSION" ]]; then
-  echo "usage: ${0:t} <version> [release notes]   or   ${0:t} --check" >&2
+POSITIONAL=()
+for argument in "$@"; do
+  case "$argument" in
+    --check) CHECK_ONLY=1 ;;
+    -*) echo "unknown option: $argument" >&2; usage; exit 2 ;;
+    *) POSITIONAL+=("$argument") ;;
+  esac
+done
+if (( ${#POSITIONAL} > 2 )); then
+  echo "too many arguments: expected a version and at most one release-notes argument" >&2
+  usage
+  exit 2
+fi
+VERSION="${POSITIONAL[1]:-}"
+if [[ -z "$VERSION" ]] && (( ! CHECK_ONLY )); then
+  usage
   exit 1
 fi
-if [[ ! "$VERSION" =~ '^[0-9]+(\.[0-9]+)+$' ]]; then
+if [[ -n "$VERSION" && ! "$VERSION" =~ '^[0-9]+(\.[0-9]+)+$' ]]; then
   echo "version should look like 1.0.1, got: $VERSION" >&2
   exit 1
 fi
-NOTES="${2:-Glassine $VERSION.}"
+NOTES="${POSITIONAL[2]:-Glassine $VERSION.}"
+
+# Lets the argument handling above be tested on its own: prints what was
+# parsed and stops before any preflight, build, git or network step.
+if [[ "${GLASSINE_RELEASE_PARSE_ONLY:-}" == 1 ]]; then
+  if (( CHECK_ONLY )); then
+    echo "parsed: mode=check version=${VERSION:-none}"
+  else
+    echo "parsed: mode=release version=$VERSION notes=$NOTES"
+  fi
+  exit 0
+fi
 
 # --- Preflight -----------------------------------------------------------
 BRANCH="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
@@ -56,7 +96,8 @@ if [[ "$(git -C "$ROOT" rev-parse HEAD)" != "$(git -C "$ROOT" rev-parse origin/m
   exit 1
 fi
 
-if (( ! CHECK_ONLY )); then
+# VERSION is always set for a release; under --check, only if one was given.
+if [[ -n "$VERSION" ]]; then
   if git -C "$ROOT" rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null \
      || git -C "$ROOT" ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
     echo "tag v$VERSION already exists" >&2
@@ -98,8 +139,20 @@ if (( ${#GENERATE_APPCAST} == 0 )); then
 fi
 
 if (( CHECK_ONLY )); then
-  echo "preflight OK: on main, clean, in sync with origin, cert + notary profile + Sparkle key present"
+  echo "preflight OK: on main, clean, in sync with origin, cert + notary profile + Sparkle key present${VERSION:+, v$VERSION free and newer than the current version}"
   exit 0
+fi
+
+# --- Tests ---------------------------------------------------------------
+# The GlassineCore suite gates the release; nothing has been bumped, built or
+# tagged yet, so a failure here leaves the tree as it was. Only Core: the root
+# package's tests open windows. Once built, the suite takes about 12 seconds
+# (one test waits out the real 10-second render watchdog); its build products
+# live in Core/.build, which is ignored.
+echo "==> GlassineCore tests"
+if ! swift test --package-path "$ROOT/Core"; then
+  echo "GlassineCore tests failed; not releasing" >&2
+  exit 1
 fi
 
 # --- Version -------------------------------------------------------------
@@ -112,8 +165,18 @@ BUILD_NUMBER=$(( $(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST")
 # the version bump has to be reverted by hand.
 PLIST_BACKUP="$(mktemp -t glassine-info-plist)"
 cp "$PLIST" "$PLIST_BACKUP"
-restore_plist() { cp "$PLIST_BACKUP" "$PLIST"; rm -f "$PLIST_BACKUP"; }
-trap restore_plist EXIT INT TERM
+# An interrupt restores and then exits: a trapped signal alone does not stop
+# zsh, so without the explicit exit the release would carry on with the old
+# version file. The exit also fires the EXIT trap, which then finds the
+# backup gone and does nothing.
+restore_plist() {
+  [[ -f "$PLIST_BACKUP" ]] || return 0
+  cp "$PLIST_BACKUP" "$PLIST"
+  rm -f "$PLIST_BACKUP"
+}
+trap restore_plist EXIT
+trap 'restore_plist; exit 130' INT
+trap 'restore_plist; exit 143' TERM
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
 echo "==> Glassine $VERSION (build $BUILD_NUMBER)"
