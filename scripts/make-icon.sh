@@ -9,6 +9,10 @@
 #
 # macOS 26 picks the light/dark variant out of Assets.car (via CFBundleIconName);
 # older systems fall back to Glassine.icns (via CFBundleIconFile).
+#
+# Everything is built in a temporary directory and copied into Support/ only
+# once every step has succeeded, so a failed render leaves the tracked icons
+# as they were. The iOS app's copy under iOS/Support is not touched.
 
 set -euo pipefail
 
@@ -21,16 +25,13 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/glassine-icon.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 ICON_NAME=Glassine                   # must match CFBundleIconName / CFBundleIconFile
-ICONPKG="$SUPPORT/$ICON_NAME.icon"
+ICONPKG="$WORK/$ICON_NAME.icon"      # built here, installed at the end
 DEPLOY_TARGET=14.0                   # matches LSMinimumSystemVersion in Info.plist
-
-mkdir -p "$SUPPORT"
 
 # ---------------------------------------------------------------- 1. artwork
 # Icon Composer layers are full-bleed and get masked to the icon shape by the
 # system; the legacy .icns art uses the inset macOS icon grid.
 echo "==> rendering Icon Composer layers"
-rm -rf "$ICONPKG"
 mkdir -p "$ICONPKG/Assets"
 swift "$RENDER" "$ICONPKG/Assets/Glassine-Light-1024.png" --full-bleed
 swift "$RENDER" "$ICONPKG/Assets/Glassine-Dark-1024.png"  --full-bleed --dark
@@ -61,7 +62,7 @@ for pair in \
 do
   cp "$WORK/glassine-legacy-${pair%%:*}.png" "$ICONSET/${pair#*:}"
 done
-iconutil -c icns "$ICONSET" -o "$SUPPORT/$ICON_NAME.icns"
+iconutil -c icns "$ICONSET" -o "$WORK/$ICON_NAME.icns"
 
 # ------------------------------------------------------------- 3. icon.json
 # Both appearances ship as full-bleed layers; `opacity-specializations` swaps
@@ -154,11 +155,17 @@ if print -r -- "$ACTOOL_LOG" | grep -qi "error:"; then
   exit 1
 fi
 
+# ------------------------------------------------------------- 5. install
+# Every step above succeeded, so only now are the tracked files replaced.
+mkdir -p "$SUPPORT"
+cp "$WORK/$ICON_NAME.icns" "$SUPPORT/$ICON_NAME.icns"
+rm -rf "$SUPPORT/$ICON_NAME.icon"
+cp -R "$ICONPKG" "$SUPPORT/$ICON_NAME.icon"
 cp "$WORK/car/Assets.car" "$SUPPORT/Assets.car"
 cp "$WORK/car/partial-Info.plist" "$SUPPORT/$ICON_NAME-partial-Info.plist"
 
 echo
 echo "wrote $SUPPORT/$ICON_NAME.icns"
-echo "wrote $ICONPKG/"
+echo "wrote $SUPPORT/$ICON_NAME.icon/"
 echo "wrote $SUPPORT/Assets.car"
 echo "wrote $SUPPORT/$ICON_NAME-partial-Info.plist  (keys the app Info.plist needs)"

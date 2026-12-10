@@ -14,7 +14,9 @@ import Testing
 /// on 2026-09-07, when footnote support added five rules to the base layer
 /// (`sup.fnref`, the `section.footnotes` block and `a.fnback`), and on
 /// 2026-11-24 for the outline-anchor CSS comment update; the rules did not
-/// change in that update. If a deliberate
+/// change in that update. Re-recorded on 2026-12-10 when the CSP gained
+/// `base-uri 'none'; form-action 'none'`; with that text taken out, both
+/// pages hashed to the 2026-11-24 digests. If a deliberate
 /// change to the stylesheet moves them again, re-record them *and* say so in
 /// HANDOFF — an accidental move is a silently different render for every
 /// Markdown document on both platforms.
@@ -41,8 +43,8 @@ struct MarkdownHTMLSnapshotTests {
 
     @Test("page() with no platformCSS is byte-identical to the pre-Phase-4 output")
     func pageIsUnchangedWithoutPlatformCSS() {
-        #expect(digest(snapshot(layout: .pages)) == "f843af62e61a7405e2192f58006857bbea27cb81c0ed69047bf88945d7cf9696")
-        #expect(digest(snapshot(layout: .continuous)) == "c9b6d320e60d1713e302a13bdcb3ddb8d3661a81b25ad17c7ce9a621e61ba326")
+        #expect(digest(snapshot(layout: .pages)) == "80f311e18c42c9b2272ea708eb2d5fc37c27fce93d8ab74c077de0d244631e7d")
+        #expect(digest(snapshot(layout: .continuous)) == "f40e4de6901f985b62bd4ae1b7b4db478b4b596cbca6ff1810b3ef34ae3bd8b6")
     }
 
     #if os(macOS)

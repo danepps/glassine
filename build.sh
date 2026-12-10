@@ -22,7 +22,21 @@ if [[ $NOTARIZE -eq 1 && ( $ADHOC -eq 1 || "$CONFIG" != release ) ]]; then
   echo "--notarize requires a Developer ID release build (no --adhoc, no --debug)" >&2
   exit 2
 fi
-echo "==> $CONFIG build, $([[ $ADHOC -eq 1 ]] && echo ad-hoc || echo 'Developer ID') signing$([[ $NOTARIZE -eq 1 ]] && echo ', notarize')"
+
+# Developer ID signing with hardened runtime when the certificate is in the
+# keychain (needed for notarization and Sparkle updates); ad-hoc otherwise, so
+# a checkout without the certificate still builds. Looked up before the build
+# so the line below says which signing this run will actually do.
+IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+  | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+if (( ADHOC )); then
+  SIGNING='ad-hoc signing'
+elif [[ -n "$IDENTITY" ]]; then
+  SIGNING='Developer ID signing'
+else
+  SIGNING='ad-hoc signing (no Developer ID Application identity in the keychain)'
+fi
+echo "==> $CONFIG build, $SIGNING$([[ $NOTARIZE -eq 1 ]] && echo ', notarize')"
 
 # AppKit chooses its native design from the executable's linked SDK version.
 # Some Swift drivers pass only --sysroot to Clang when linking; Clang then
@@ -107,10 +121,7 @@ fi
 mkdir -p "$APP/Contents/Frameworks"
 ditto "${SPARKLE_FW[1]}" "$APP/Contents/Frameworks/Sparkle.framework"
 
-# Developer ID signing with hardened runtime when the certificate is in the
-# keychain (needed for notarization and Sparkle updates); ad-hoc otherwise.
-IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-  | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+# IDENTITY was looked up at the top.
 if [[ -n "$IDENTITY" && $ADHOC -eq 0 ]]; then
   SIGN_ID="$IDENTITY"
   SIGN_OPTS=(--options runtime --timestamp)

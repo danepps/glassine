@@ -134,9 +134,40 @@ final class ReaderPDFView: PDFView {
         if recognizer.state == .ended { turnPage(turn) }
     }
 
-    /// How an address is opened. A seam for tests, which must never launch a
-    /// browser.
+    /// How an address is opened once `LinkPolicy` allows it. A seam for tests,
+    /// which must never launch a browser.
     var openURL: (URL) -> Void = { _ = NSWorkspace.shared.open($0) }
+
+    /// How a linked PDF or Markdown file is opened in Glassine. A seam for tests.
+    var openDocument: (URL) -> Void = { url in
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+            if let error { NSApp.presentError(error) }
+        }
+    }
+
+    /// How a linked file Glassine does not read is shown instead of opened.
+    /// A seam for tests.
+    var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+
+    /// Asks whether to open a link of another kind. A seam for tests, which
+    /// must never show an alert.
+    var confirmOpen: (URL, NSWindow?, @escaping (Bool) -> Void) -> Void = { url, window, completion in
+        MainActor.assumeIsolated { LinkPolicy.confirmOpening(url, in: window, completion: completion) }
+    }
+
+    /// Every link the reader clicks ends here, whoever read it.
+    func follow(_ url: URL) {
+        switch LinkPolicy.action(for: url, document: highlightDocument?.fileURL) {
+        case .open(let url): openURL(url)
+        case .openInGlassine(let file): openDocument(file)
+        case .revealInFinder(let file): revealInFinder(file)
+        case .confirm(let url):
+            confirmOpen(url, window) { [weak self] confirmed in
+                if confirmed { self?.openURL(url) }
+            }
+        case .ignore: break
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -179,12 +210,18 @@ final class ReaderPDFView: PDFView {
     /// address). PDFKit reads only to the end of the line, so the second kind
     /// is opened as the whole address under the press instead.
     fileprivate func pdfKitWillOpen(_ url: URL) {
+        // Consumed here: a link opened with no new press since (by
+        // accessibility, say) must not be read as this one. The context
+        // menu's Open Link never comes this way: PDFKit opens that address
+        // itself, so `routeLinkItems(in:link:)` replaces the item.
+        let press = lastPress
+        lastPress = nil
         // The second click of a double click: the first already opened it.
-        if let press = lastPress, press.clickCount > 1 { return }
-        if let press = lastPress, let whole = textLink(atViewPoint: press.point) {
-            openURL(whole)
+        if let press, press.clickCount > 1 { return }
+        if let press, let whole = textLink(atViewPoint: press.point) {
+            follow(whole)
         } else {
-            openURL(url)
+            follow(url)
         }
     }
 
@@ -207,7 +244,9 @@ final class ReaderPDFView: PDFView {
         guard let url = pendingTextLink else { return }
         pendingTextLink = nil
         if recognizer.state == .ended, textLink(atViewPoint: recognizer.location(in: self)) == url {
-            openURL(url)
+            // This press was the click's; PDFKit does not open it too.
+            lastPress = nil
+            follow(url)
         }
     }
 
@@ -264,6 +303,7 @@ final class ReaderPDFView: PDFView {
             item.identifier?.rawValue.hasPrefix("glassine.context.") == true {
             menu.removeItem(item)
         }
+        routeLinkItems(in: menu, link: link(atViewPoint: point))
         if currentSelection?.string?.isEmpty == false {
             let copy = menu.addItem(withTitle: "Copy Without Cleanup", action: #selector(copyRaw(_:)), keyEquivalent: "")
             copy.target = self
@@ -295,6 +335,115 @@ final class ReaderPDFView: PDFView {
             menu.insertItem(separator, at: 1)
         }
         return menu
+    }
+
+    // MARK: Links in the context menu
+
+    /// PDFKit's Open Link (`openRepresentedLink:`) opens its address with
+    /// NSWorkspace itself, without asking the delegate, and its Open With
+    /// submenu hands the address to another app the same way. Either would
+    /// open an smb share or run a `.command` file without `LinkPolicy`.
+    nonisolated static let pdfKitOpenLink = "openRepresentedLink:"
+
+    /// The PDFKit and AppKit items a menu on a link keeps: copying, looking
+    /// up, and the zoom, layout and page items. Anything else PDFKit puts in
+    /// that menu, now or in a later release, is taken out, because a new item
+    /// might open the link outside the policy too.
+    nonisolated static let safeLinkMenuActions: Set<String> = [
+        "copy:", "copyLink:", "selectAll:", "_rvMenuItemAction", "_searchInGoogle:",
+        "zoomIn:", "zoomOut:", "_setAutoSize:", "_setActualSize:",
+        "_setSinglePage:", "_setSinglePageScrolling:", "_setDoublePage:", "_setDoublePageScrolling:",
+        "goToNextPage:", "goToPreviousPage:",
+    ]
+
+    /// The address a press at this point would follow: a link annotation's,
+    /// or a plain-text address on the page.
+    func link(atViewPoint point: NSPoint) -> URL? {
+        if let page = page(for: point, nearest: false),
+           let annotation = page.annotation(at: convert(point, to: page)), annotation.type == "Link" {
+            if let action = annotation.action as? PDFActionURL { return action.url }
+            if let action = annotation.action as? PDFActionRemoteGoTo { return action.url }
+            return annotation.url
+        }
+        return textLink(atViewPoint: point)
+    }
+
+    /// Makes a context menu on a link open it only through `follow(_:)`.
+    ///
+    /// A menu is on a link when there is one under the press, or when PDFKit
+    /// put link items in it: its Open Link, found by action, or any item
+    /// carrying an address (Open Link carries the link, each Open With entry
+    /// an app). In such a menu every item not on the safe list goes, at any
+    /// depth, Open With among them; then Open Link comes back as ours, where
+    /// PDFKit's stood, carrying the address read here (for a plain-text
+    /// address, the whole of it, not PDFKit's first line). If PDFKit's Open
+    /// Link is no longer recognised, ours goes in at the top and the change is
+    /// logged; the safe list still keeps out whatever replaced it.
+    func routeLinkItems(in menu: NSMenu, link: URL?) {
+        let pdfKitItem = Self.firstItem(in: menu) { $0.action.map(NSStringFromSelector) == Self.pdfKitOpenLink }
+        let pdfKitOffersLink = pdfKitItem != nil || Self.firstItem(in: menu) { $0.representedObject is URL } != nil
+        guard link != nil || pdfKitOffersLink else { return }
+        var index = 0
+        if let pdfKitItem, pdfKitItem.menu === menu { index = menu.index(of: pdfKitItem) }
+        Self.removeUnsafeLinkItems(from: menu)
+        if let url = link ?? (pdfKitItem?.representedObject as? URL) {
+            if pdfKitOffersLink && pdfKitItem == nil {
+                NSLog("Glassine: PDFKit's Open Link (%@) was not in the menu on a link; using our own", Self.pdfKitOpenLink)
+            }
+            let item = NSMenuItem(title: pdfKitItem?.title ?? "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = url
+            item.identifier = NSUserInterfaceItemIdentifier("glassine.context.openLink")
+            menu.insertItem(item, at: min(index, menu.numberOfItems))
+        }
+        Self.tidySeparators(in: menu)
+    }
+
+    @objc func openLinkFromMenu(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        follow(url)
+    }
+
+    /// PDFKit's own action, should any menu still reach it (one built some
+    /// other way than `menu(for:)`): the address it carries is followed under
+    /// the policy instead. Declared only in Objective-C, so not an `override`.
+    @objc(openRepresentedLink:) func openRepresentedLink(_ sender: Any?) {
+        guard let url = (sender as? NSMenuItem)?.representedObject as? URL else { return }
+        follow(url)
+    }
+
+    private static func firstItem(in menu: NSMenu, where matches: (NSMenuItem) -> Bool) -> NSMenuItem? {
+        for item in menu.items {
+            if matches(item) { return item }
+            if let submenu = item.submenu, let found = firstItem(in: submenu, where: matches) { return found }
+        }
+        return nil
+    }
+
+    /// Takes out, at every depth, each item whose action is not on the safe
+    /// list. A submenu goes when nothing in it is left.
+    private static func removeUnsafeLinkItems(from menu: NSMenu) {
+        for item in menu.items where !item.isSeparatorItem {
+            if let submenu = item.submenu {
+                removeUnsafeLinkItems(from: submenu)
+                if !submenu.items.contains(where: { !$0.isSeparatorItem }) { menu.removeItem(item) }
+            } else if item.action.map({ safeLinkMenuActions.contains(NSStringFromSelector($0)) }) != true {
+                menu.removeItem(item)
+            }
+        }
+    }
+
+    /// No separator at either end, and never two together.
+    private static func tidySeparators(in menu: NSMenu) {
+        var previousWasSeparator = true
+        for item in menu.items {
+            if item.isSeparatorItem && previousWasSeparator {
+                menu.removeItem(item)
+            } else {
+                previousWasSeparator = item.isSeparatorItem
+            }
+        }
+        if let last = menu.items.last, last.isSeparatorItem { menu.removeItem(last) }
     }
 
     func makeHighlightMenuItem(annotation: PDFAnnotation?) -> NSMenuItem {
@@ -522,6 +671,12 @@ private final class TextLinkClickFilter: NSObject, NSGestureRecognizerDelegate, 
         view?.pdfKitWillOpen(url)
     }
 
+    /// A link into another file (a remote go-to), under the same policy: a
+    /// PDF opens in Glassine at its first page, any other file is only shown.
+    func pdfViewOpenPDF(_ sender: PDFView, forRemoteGoToAction action: PDFActionRemoteGoTo) {
+        view?.follow(action.url)
+    }
+
     /// Mouse input. Also asked about scroll and magnify events, which are
     /// never a click.
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
@@ -600,6 +755,9 @@ extension ReaderPDFView: NSMenuItemValidation {
         }
         if menuItem.action == #selector(copyRaw(_:)) {
             return currentSelection?.string?.isEmpty == false
+        }
+        if menuItem.action == #selector(openLinkFromMenu(_:)) {
+            return menuItem.representedObject is URL
         }
         guard let inherited = Self.pdfViewValidate else { return true }
         return inherited(self, #selector(NSMenuItemValidation.validateMenuItem(_:)),

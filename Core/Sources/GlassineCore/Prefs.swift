@@ -380,8 +380,11 @@ public enum Prefs {
     /// dates, and holds only paths.
     public static var recentDocuments: [RecentDocument] {
         get {
-            let stored = defaults.array(forKey: Key.recentDocuments) as? [[String: Any]] ?? []
-            return stored.compactMap(RecentDocument.init(stored:))
+            // Element by element: a cast of the whole array fails on one damaged
+            // element, and the next write would then save an empty list over
+            // the rest.
+            let stored = defaults.array(forKey: Key.recentDocuments) ?? []
+            return stored.compactMap { ($0 as? [String: Any]).flatMap(RecentDocument.init(stored:)) }
         }
         set {
             recentsLock.withLock { storeRecentDocuments(newValue) }
@@ -507,10 +510,19 @@ public enum Prefs {
         guard moved.path != entry.path || stale else { return }
         let refreshedBookmark = stale ? (try? url.bookmarkData()) : nil
         updateRecentDocuments { list in
-            if let index = list.firstIndex(where: { $0.path == entry.path }) {
-                list[index].path = moved.path
-                if stale { list[index].bookmark = refreshedBookmark }
+            guard let index = list.firstIndex(where: { $0.path == entry.path }) else { return }
+            // A file renamed and then reopened under its new name already has
+            // an entry there. Keep one: the more recent, at its own place.
+            if moved.path != entry.path,
+               let other = list.firstIndex(where: { $0.path == moved.path }) {
+                if other < index {
+                    list.remove(at: index)
+                    return
+                }
+                list.remove(at: other)
             }
+            list[index].path = moved.path
+            if stale { list[index].bookmark = refreshedBookmark }
         }
     }
 }

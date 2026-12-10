@@ -18,8 +18,8 @@ struct FileWatcherTests {
         try await body(url)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+    private func waitUntil(seconds: TimeInterval = 5, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
         while !condition() && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -95,6 +95,67 @@ struct FileWatcherTests {
             #expect(counter.count == 0)
             try Data("new file changed".utf8).write(to: destination, options: .atomic)
             try await waitUntil { counter.count == 1 }
+        }
+    }
+
+    @Test("A folder removed and later recreated with the file in it is still watched")
+    func folderRemovedAndRecreated() async throws {
+        try await withFile { url in
+            // A build that empties its output folder: watch out/doc.pdf, not a
+            // file at the top of the scratch folder, so the folder can go.
+            let folder = url.deletingLastPathComponent().appendingPathComponent("out", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let doc = folder.appendingPathComponent("doc.pdf")
+            try Data("first build".utf8).write(to: doc)
+
+            let counter = Counter()
+            let watcher = FileWatcher(url: doc) { counter.count += 1 }
+            defer { watcher.stop() }
+            try await Task.sleep(for: .milliseconds(100))
+
+            try FileManager.default.removeItem(at: folder)
+            // Well past the quick reopen tries (five, 0.2 s apart).
+            try await Task.sleep(for: .milliseconds(2000))
+            #expect(counter.count == 0)
+
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("second build, a different size".utf8).write(to: doc)
+            try await waitUntil(seconds: 10) { counter.count >= 1 }
+
+            // And it keeps watching the recreated file.
+            let seen = counter.count
+            try Data("third build, different again".utf8).write(to: doc, options: .atomic)
+            try await waitUntil(seconds: 10) { counter.count > seen }
+        }
+    }
+
+    @Test("Retries for a missing file end with stop(), and do not keep a dropped watcher alive")
+    func retriesEndWithStop() async throws {
+        try await withFile { url in
+            let folder = url.deletingLastPathComponent()
+            let missing = folder.appendingPathComponent("gone", isDirectory: true)
+                .appendingPathComponent("later.pdf")
+            let counter = Counter()
+            let watcher = FileWatcher(url: missing) { counter.count += 1 }
+            // Past the quick tries, into the slow ones.
+            try await Task.sleep(for: .milliseconds(1500))
+            watcher.stop()
+            try FileManager.default.createDirectory(at: missing.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data("arrived after the stop".utf8).write(to: missing)
+            try await Task.sleep(for: .milliseconds(2500))
+            #expect(counter.count == 0)
+
+            // Never stopped, only released: a pending retry holds it weakly.
+            weak var dropped: FileWatcher?
+            do {
+                let other = FileWatcher(url: folder.appendingPathComponent("nowhere/x.pdf")) {
+                    counter.count += 1
+                }
+                dropped = other
+                try await Task.sleep(for: .milliseconds(1500))
+            }
+            try await waitUntil { dropped == nil }
         }
     }
 }

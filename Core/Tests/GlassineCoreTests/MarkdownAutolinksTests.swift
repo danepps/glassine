@@ -97,6 +97,34 @@ struct MarkdownAutolinksTests {
     }
     #endif
 
+    #if os(macOS)
+    @Test("Rejected address candidates finish within a bounded subprocess")
+    func rejectedCandidatesScale() async {
+        await #expect(processExitsWith: .success) {
+            // Each rejected candidate used to scan on to the end of the run
+            // before it was rejected. Kill only the child if that returns.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { exit(124) }
+            // No host after any scheme.
+            let noHost = String(repeating: "http://(", count: 12_500)
+            guard MarkdownAutolinker.segments(in: noHost) == [.text(noHost)] else { exit(1) }
+            // Every candidate runs into the emphasis that follows the run.
+            let cutOff = String(repeating: "http://x(", count: 12_500)
+            guard MarkdownAutolinker.segments(in: cutOff, continuesIntoMarkup: true) ==
+                    [.text(cutOff)] else { exit(2) }
+        }
+    }
+    #endif
+
+    @Test("A cut-off candidate leaves the rest of its run as text, and a hostless one does not")
+    func rejectedCandidates() {
+        #expect(MarkdownAutolinker.segments(in: "a https://x.example/~u/https://y.example/",
+                                            continuesIntoMarkup: true) ==
+                [.text("a https://x.example/~u/https://y.example/")])
+        #expect(MarkdownAutolinker.segments(in: "http://(https://x.example") ==
+                [.text("http://("), .link("https://x.example")])
+        #expect(MarkdownAutolinker.segments(in: "end http://") == [.text("end http://")])
+    }
+
     @Test("Bracket balances survive interleaved punctuation and entity trimming")
     func mixedBracketSuffixes() {
         let address = "https://example.com/(one)[two]"

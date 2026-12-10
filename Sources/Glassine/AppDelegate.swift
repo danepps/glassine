@@ -100,6 +100,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        // AppKit closes the remaining windows after this, and each saves its
+        // place as it closes; saving here does not depend on that order.
+        for document in NSDocumentController.shared.documents {
+            for case let reader as ReaderWindowController in document.windowControllers {
+                reader.saveReadingPosition()
+            }
+        }
+        // Opens and Recents removals are written on a background queue, which
+        // the process would otherwise exit in the middle of.
+        Prefs.flushRecentDocumentWrites()
     }
 
     /// Quit review starts before any document closes, and a document with
@@ -116,9 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // not an Open panel: the reader's own files are more use than the file tree.
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
+    /// A minimised reader is not a visible window to AppKit, but it is a
+    /// document the reader has open: the Dock click is for bringing it back,
+    /// not for the Recents window.
     func applicationShouldHandleReopen(_ sender: NSApplication,
                                        hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { RecentsWindowController.shared.show() }
+        if !flag && !ReaderWindowController.anyWindowIsOpen { RecentsWindowController.shared.show() }
         return true
     }
 

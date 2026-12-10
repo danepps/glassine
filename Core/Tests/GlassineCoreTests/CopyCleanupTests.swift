@@ -400,6 +400,15 @@ struct CopyCleanupTests {
                 == "first\n\nsecond")
     }
 
+    @Test("The text-only path splits CRLF and CR line ends as well as LF")
+    func textOnlyOtherLineEnds() {
+        // "\r\n" is a single Character, so splitting on "\n" alone misses it.
+        #expect(CopyCleanup.text("The text of the consti-\r\ntution says\r\n\r\notherwise.")
+                == "The text of the constitution says\notherwise.")
+        #expect(CopyCleanup.text("The text of the consti-\rtution says\r\rotherwise.")
+                == "The text of the constitution says\notherwise.")
+    }
+
     // MARK: PDFKit
 
     /// The convenience over a real `PDFDocument`, drawn here with Core Text so

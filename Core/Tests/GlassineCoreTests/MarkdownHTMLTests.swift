@@ -1,4 +1,5 @@
 import Foundation
+import Markdown
 import Testing
 @testable import GlassineCore
 
@@ -406,6 +407,213 @@ struct MarkdownHTMLTests {
         #expect(html.contains("class=\"language-cx\""))
     }
 
+    /// A forbidden element start anywhere in the output, closing tags aside
+    /// (an orphaned `</script>` is inert and the reader keeps it).
+    private func liveForbiddenTag(in html: String) -> Bool {
+        html.range(of: #"<\s*(meta|link|base|script|iframe|object|embed)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    @Test("Inline attributes cannot write raw HTML, in the reader or in a preview",
+          arguments: [MarkdownHTML.Output.pdf, .preview])
+    func inlineAttributes(output: MarkdownHTML.Output) {
+        // cmark parses `^[text](attributes)` with no extension, and the
+        // formatter writes the attributes into a span with only `"` changed.
+        let markdown = """
+        ^[shown *text*](" ><meta http-equiv=refresh content=0;url=https://evil.example/><form action=https://evil.example/><input name=q></form><a href=file:///tmp/example>y</a><span x=")
+
+        After.
+        """
+        let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil, output: output).html
+        for tag in ["<meta", "<form", "<input", "<span", "<a "] {
+            #expect(!html.contains(tag), "\(tag) in \(html)")
+        }
+        #expect(!html.contains("evil.example"))
+        #expect(!html.contains("file:"))
+        // The bracketed text is kept, formatting and all.
+        #expect(html.contains("<p>shown <em>text</em></p>"))
+        #expect(html.contains("<p>After.</p>"))
+    }
+
+    @Test("Inline attributes are refused wherever they nest",
+          arguments: [MarkdownHTML.Output.pdf, .preview])
+    func nestedInlineAttributes(output: MarkdownHTML.Output) {
+        // The visitors for links and images are the rewriters' own, and a
+        // heading's HTML is generated apart from the formatter: each is a
+        // place a child could slip past the default visit.
+        let payload = #"^[x](" ><meta http-equiv=refresh content=0;url=https://evil.example/><form action=https://evil.example/>)"#
+        let contexts = [
+            "![\(payload)](picture.png)",
+            "[\(payload)](https://example.com/)",
+            "# Heading \(payload)",
+            "| a |\n|---|\n| \(payload) |",
+            "> *\(payload)*",
+            "- **\(payload)**",
+            "Text[^1]\n\n[^1]: \(payload)",
+        ]
+        for markdown in contexts {
+            let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil, output: output).html
+            for tag in ["<meta", "<form", "data-attributes"] {
+                #expect(!html.contains(tag), "\(tag) from \(markdown): \(html)")
+            }
+        }
+    }
+
+    private func nodeTypes(_ markup: Markup) -> [String] {
+        [String(describing: type(of: markup))] + markup.children.flatMap { nodeTypes($0) }
+    }
+
+    @Test("Node types the sanitiser does not know keep their text and lose their markup",
+          arguments: [MarkdownHTML.Output.pdf, .preview])
+    func unknownNodesFailClosed(output: MarkdownHTML.Output) throws {
+        // One of each node the pipeline's own parse does not produce today,
+        // each carrying a payload the formatter would write unescaped, or a
+        // name or argument it would at least not escape.
+        let payload = #"" ><b id="leak">"#
+        let document = Document(
+            Paragraph(InlineAttributes(attributes: payload, Emphasis(Text("attributed")))),
+            Paragraph(Text("A "), SymbolLink(destination: #"<b id="leak">"#), Text(" symbol.")),
+            BlockDirective(name: "Directive", argumentText: payload,
+                           children: Paragraph(Text("Directive body."))),
+            DoxygenParameter(name: payload, children: Paragraph(Text("Parameter."))),
+            DoxygenReturns(children: Paragraph(Text("Returns."))),
+            DoxygenNote(children: Paragraph(Text("Note."))),
+            DoxygenAbstract(children: Paragraph(Text("Abstract."))),
+            DoxygenDiscussion(children: Paragraph(Text("Discussion."))),
+            CustomBlock([Paragraph(Text("Custom block "), CustomInline("custom inline"))])
+        )
+        let unknown = ["InlineAttributes", "SymbolLink", "BlockDirective", "DoxygenParameter",
+                       "DoxygenReturns", "DoxygenNote", "DoxygenAbstract", "DoxygenDiscussion",
+                       "CustomBlock", "CustomInline"]
+        // Not vacuous: every one of them is in the tree going in.
+        #expect(Set(unknown).isSubset(of: Set(nodeTypes(document))))
+
+        let clean = MarkdownHTML.sanitised(document, output: output)
+        let remaining = Set(nodeTypes(clean))
+        for type in unknown { #expect(!remaining.contains(type), "\(type) survived") }
+
+        let html = HTMLFormatter.format(clean)
+        #expect(!html.contains("<b"), "\(html)")
+        #expect(!html.contains("<span"))
+        #expect(!html.contains("data-attributes"))
+        for text in ["<em>attributed</em>", "Directive body.", "Parameter.", "Returns.", "Note.",
+                     "Abstract.", "Discussion.", "Custom block ", "custom inline"] {
+            #expect(html.contains(text), "\(text) missing from \(html)")
+        }
+        // A leaf that had text to show shows it as text.
+        #expect(html.contains("&lt;b id="))
+    }
+
+    @Test("The same node types are neutralised when real parsing produces them")
+    func unknownNodesFromParsing() throws {
+        let markdown = """
+        A ``<b id="leak">`` symbol link.
+
+        @Directive(argument: "<b>") {
+          Directive body.
+        }
+        """
+        let document = Document(parsing: markdown,
+                                options: [.parseBlockDirectives, .parseSymbolLinks])
+        let before = Set(nodeTypes(document))
+        #expect(before.contains("SymbolLink") && before.contains("BlockDirective"))
+        let html = HTMLFormatter.format(MarkdownHTML.sanitised(document, output: .pdf))
+        #expect(!html.contains("<b"), "\(html)")
+        #expect(html.contains("Directive body."))
+    }
+
+    @Test("The page's CSP also forbids a base URL and form submission")
+    func cspBackstop() {
+        let page = MarkdownHTML.page(body: "", title: "",
+                                     styling: MarkdownStyling(styleID: "manuscript", css: "",
+                                                              size: 12, layout: .pages))
+        #expect(page.contains("content=\"default-src 'none'; img-src data:; "
+                              + "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\""))
+    }
+
+    @Test("A forbidden tag rebuilt by removing another, or left without its >, does not survive",
+          arguments: [
+            "<div>\n<me<link>ta http-equiv=\"refresh\" content=\"0;url=https://evil.example/\">\n</div>",
+            "<div>\n<scr<base>ipt src=\"https://evil.example/x.js\"></script>\n</div>",
+            "<div>\n<me<link><link>ta http-equiv=\"refresh\" content=\"0\">\n</div>",
+            "<base href=\"https://evil.example/\"\n\nA [relative](#frag) link.",
+            "<link rel=\"preconnect\" href=\"https://evil.example/\"\n\nA [relative](#frag) link.",
+            "<div>\n<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example/\"\n\nA [relative](#frag) link.",
+            "<div>\n<META\thttp-equiv=refresh content=\"0;url=https://evil.example/\"\n\nA [relative](#frag) link.",
+            "<div>\n<x title=\"<script>\">kept?</x>\n</div>"
+          ])
+    func reassembledAndUnterminatedTags(markdown: String) {
+        let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil).html
+        #expect(!liveForbiddenTag(in: html), "\(html)")
+        // What follows an unterminated tag's node is untouched.
+        if markdown.contains("[relative]") {
+            #expect(html.contains("<p>A <a href=\"#frag\">relative</a> link.</p>"))
+        }
+    }
+
+    @Test("Tag scanning keeps ordinary raw HTML exactly as written")
+    func tagScannerPassesOrdinaryHTML() {
+        let markdown = """
+        <div class="note" title="a > b">Kept <metadata>x</metadata> <links/> a < b</div>
+
+        Inline <b>bold</b>, <basefont>, <meta-data> and a closing </script> tag.
+        """
+        let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil).html
+        #expect(html.contains(#"<div class="note" title="a > b">Kept <metadata>x</metadata> <links/> a < b</div>"#))
+        #expect(html.contains("<b>bold</b>"))
+        #expect(html.contains("<basefont>"))
+        #expect(html.contains("</script>"))
+        // `\b` as before: a hyphen ends the name, so this one goes.
+        #expect(!html.contains("<meta-data>"))
+    }
+
+    #if os(macOS)
+    @Test("Unterminated and repeated tags are sanitised within a bounded subprocess")
+    func tagScanningScales() async {
+        await #expect(processExitsWith: .success) {
+            // The regex this replaced backtracked from every `<` to the end of
+            // the node: 96 KB of `<meta ` took about 14 s per pass. Kill only
+            // the child if that behaviour returns.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { exit(124) }
+            for (unit, count) in [("<meta ", 16_000), ("<meta ", 100_000), ("<x <meta ", 100_000),
+                                  ("<scr<base>ipt ", 100_000), ("<script>", 100_000), ("<x ", 100_000)] {
+                // No `>` after the run: one at the end would let the first
+                // tag match all of it at once.
+                let markdown = "<div>\n" + String(repeating: unit, count: count)
+                let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil).html
+                guard html.range(of: #"<\s*(meta|link|base|script|iframe|object|embed)\b"#,
+                                 options: [.regularExpression, .caseInsensitive]) == nil else { exit(1) }
+            }
+        }
+    }
+    #endif
+
+    @Test("Raw HTML cannot forge a private outline link")
+    func rawOutlineLinks() {
+        let markdown = """
+        # Real heading
+
+        One <a href="glassine-outline://0">plain</a>, <A HREF='GLASSINE-OUTLINE://0'>upper</A>, \
+        <a href="glassine&#45;outline://0">numeric</a>, <a href="&#x67;lassine-outline:0">hex</a>, \
+        <a href="glassine-out&#108ine://0">unterminated</a>, \
+        <a href="glassine-outline&colon;//0">named</a>, <a href="glassine-out&Tab;line://0">tab</a> \
+        and <a href="https://example.com/">ordinary</a>.
+
+        <div><a href=" glassine-outline://0">block</a></div>
+        """
+        let html = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil).html
+        // The heading's own anchor is the only one.
+        #expect(html.lowercased().components(separatedBy: "glassine-outline").count - 1 == 1, "\(html)")
+        for encoded in ["&#45;outline", "&#x67;lassine", "&#108ine", "outline&colon;", "&Tab;line"] {
+            #expect(!html.contains(encoded))
+        }
+        // The link text stays, as it does for a Markdown link to the scheme.
+        for text in ["plain", "upper", "numeric", "hex", "unterminated", "named", "tab", "block"] {
+            #expect(html.contains(text))
+        }
+        #expect(html.contains("<a href=\"https://example.com/\">ordinary</a>"))
+    }
+
     @Test("A symlink pointing outside the document's folder is not inlined")
     func imageSymlinkEscape() throws {
         let root = TempDirectory()
@@ -573,6 +781,63 @@ struct MarkdownFootnoteTests {
         // real one below it.
         #expect(html.contains("The note."))
     }
+
+    @Test("A backtick line with a backtick after its opening run is not a fence")
+    func backtickInfoString() {
+        // CommonMark: a backtick fence's info string cannot contain a
+        // backtick, so this line is a paragraph with a code span in it.
+        let html = convert("```inline``` text\n\nSee the note.[^1]\n\n[^1]: The note.\n").html
+        #expect(html.contains("<p><code>inline</code> text</p>"))
+        #expect(html.contains("class=\"fnref\""))
+        #expect(html.contains("The note."))
+        #expect(!html.contains("[^1]"))
+
+        // A tilde fence may carry one, and still hides a definition-shaped line.
+        let tilde = convert("~~~ a`b\n[^1]: not a definition\n~~~\n\nText.[^1]\n\n[^1]: Real.\n").html
+        #expect(tilde.contains("[^1]: not a definition"))
+        #expect(tilde.contains("Real."))
+        #expect(tilde.components(separatedBy: "class=\"fnref\"").count - 1 == 1)
+    }
+
+    @Test("A label cannot contain an opening bracket, at either end")
+    func bracketInLabel() {
+        // As in GFM, where a footnote label follows the link label rules.
+        let html = convert("Text.[^a[b]\n\n[^a[b]: Not a note.\n").html
+        #expect(!html.contains("class=\"fnref\""))
+        #expect(html.contains("[^a[b]: Not a note."))
+        // A reference straight after a stray `[^` is still found.
+        let after = convert("Odd [^[^n] here.\n\n[^n]: The note.\n").html
+        #expect(after.contains("Odd [^<sup class=\"fnref\""))
+    }
+
+    @Test("An escaped reference still becomes a marker")
+    func escapedReference() {
+        // Left alone: cmark merges adjacent text nodes when it finishes, so
+        // the tree no longer shows that the `[` was escaped. This records the
+        // behaviour, and fails once something fixes it.
+        withKnownIssue("cmark removes the backslash before the Referencer sees the text") {
+            let html = convert("Literal \\[^1] here.\n\n[^1]: The note.\n").html
+            #expect(!html.contains("class=\"fnref\""))
+        }
+    }
+
+    #if os(macOS)
+    @Test("An unclosed run of reference openers is scanned within a bounded subprocess")
+    func referenceScanScales() async {
+        await #expect(processExitsWith: .success) {
+            // Each `[^` used to scan to the next `]` or space, which here is
+            // the end of the run. Kill only the child if that returns.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { exit(124) }
+            let run = String(repeating: "[^a", count: 100_000)
+            var referencer = MarkdownFootnotes.Referencer(slugs: ["a": "a"])
+            let document = Document(Paragraph(Text(run + "[^a] end")))
+            guard let rewritten = referencer.visit(document),
+                  referencer.order == ["a"],
+                  HTMLFormatter.format(rewritten).hasSuffix("<a href=\"#fn-a\">1</a></sup> end</p>\n")
+            else { exit(1) }
+        }
+    }
+    #endif
 
     @Test("A heading immediately after a definition stays in the body and outline",
           arguments: [false, true])

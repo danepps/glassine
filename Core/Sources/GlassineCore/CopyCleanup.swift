@@ -85,7 +85,9 @@ public enum CopyCleanup {
         var out = ""
         var started = false
         var pendingBreak = false
-        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+        // Any line end, not just "\n": "\r\n" is a single Character, so a
+        // split on "\n" would leave CRLF text in one piece.
+        for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             // A page image is neither text nor a blank line.
             if PageTextMap.isGraphicOnly(String(rawLine)) { continue }
             let line = collapsingSpaces(withoutGraphics(String(rawLine)))

@@ -43,11 +43,18 @@ public enum GlassineURL {
         // Path forms. Strip the authority marker; a lone "open" host is a verb.
         if rest.hasPrefix("//") {
             rest.removeFirst(2)
-            if rest.lowercased().hasPrefix("open/") { rest.removeFirst(4) }
+            let host = rest.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+            if host.lowercased() == "open" {
+                rest.removeFirst(host.count)
+                // The verb alone (glassine://open, glassine://open?) names no
+                // file; it is not a file called "open" at the top of the disk.
+                guard rest.hasPrefix("/") else { return nil }
+            }
         }
         if let hash = rest.firstIndex(of: "#") { rest = String(rest[..<hash]) }
         let decoded = rest.removingPercentEncoding ?? rest
-        guard !decoded.isEmpty else { return nil }
+        // A bare "/" is the top of the disk, not a file.
+        guard !decoded.isEmpty, decoded != "/" else { return nil }
         if decoded.hasPrefix("/") || decoded.hasPrefix("~") {
             return location(from: decoded)
         }
