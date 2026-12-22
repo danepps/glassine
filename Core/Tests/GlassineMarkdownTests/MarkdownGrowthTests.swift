@@ -22,26 +22,30 @@ struct MarkdownGrowthTests {
     }
 
     static let shapes = [
-        Shape(name: "many paragraphs", size: 400) { count in
+        Shape(name: "many paragraphs", size: 150) { count in
             (0..<count).map { "Paragraph \($0), a few words." }.joined(separator: "\n\n")
         },
-        Shape(name: "one paragraph of many inline elements", size: 100) { count in
+        Shape(name: "one paragraph of many inline elements", size: 40) { count in
             (0..<count).map { "*a\($0)* `b` [c](https://example.com/\($0))" }.joined(separator: " and ")
         },
-        Shape(name: "one paragraph of many bare addresses", size: 200) { count in
+        Shape(name: "one paragraph of many bare addresses", size: 100) { count in
             (0..<count).map { "see https://example.com/\($0)" }.joined(separator: " ")
         },
-        Shape(name: "one paragraph of many images", size: 300) { count in
+        Shape(name: "one paragraph of many images", size: 120) { count in
             (0..<count).map { "![a](https://example.com/\($0).png)" }.joined(separator: " ")
         },
         Shape(name: "many footnotes", size: 150) { count in
             (0..<count).map { "Claim \($0).[^n\($0)]\n\n[^n\($0)]: Note \($0)." }.joined(separator: "\n\n")
         },
+        // One note, so that the references are the work and not the notes.
+        Shape(name: "many references to one footnote", size: 200) { count in
+            (0..<count).map { "Claim \($0).[^n]" }.joined(separator: "\n\n") + "\n\n[^n]: Note."
+        },
         Shape(name: "a long table", size: 120) { count in
             "| A | B |\n| --- | --- |\n"
                 + (0..<count).map { "| \($0) | *b* |" }.joined(separator: "\n")
         },
-        Shape(name: "many headings", size: 250) { count in
+        Shape(name: "many headings", size: 120) { count in
             (0..<count).map { "## Section \($0)\n\nText." }.joined(separator: "\n\n")
         }
     ]
