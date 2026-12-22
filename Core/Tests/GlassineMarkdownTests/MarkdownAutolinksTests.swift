@@ -77,7 +77,7 @@ struct MarkdownAutolinksTests {
         #expect(hrefs(html("ftp://example.com and mailto:a@b.c")).isEmpty)
     }
 
-    #if os(macOS)
+    #if !os(iOS)
     @Test("Long closing-bracket suffixes finish within a bounded subprocess")
     func longBracketSuffixes() async {
         await #expect(processExitsWith: .success) {
@@ -97,7 +97,7 @@ struct MarkdownAutolinksTests {
     }
     #endif
 
-    #if os(macOS)
+    #if !os(iOS)
     @Test("Rejected address candidates finish within a bounded subprocess")
     func rejectedCandidatesScale() async {
         await #expect(processExitsWith: .success) {
@@ -219,7 +219,7 @@ struct MarkdownAutolinksTests {
     func headingOutputPolicy() {
         for output in [MarkdownHTML.Output.pdf, .preview] {
             for fixture in headingCases {
-                #if os(macOS)
+                #if !os(iOS)
                 let inner = fixture.linked
                 let linkCount = 2
                 #else
@@ -236,7 +236,7 @@ struct MarkdownAutolinksTests {
                     #expect(converted.html.contains("<h2 id=\"\(fixture.slug)\">\(inner)</h2>"))
                     #expect(!converted.html.contains("glassine-outline:"))
                 } else {
-                    #if os(macOS)
+                    #if !os(iOS)
                     #expect(converted.html.contains("&#160;</a>\(inner)</h2>"))
                     #else
                     #expect(converted.html.contains("<a class=\"fh\" href=\"glassine-outline://0\">\(inner)</a>"))
