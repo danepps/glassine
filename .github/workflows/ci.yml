@@ -15,7 +15,9 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           swift --version
-      - run: swift test --package-path Core
+      # One test at a time: the find tests time a half-second fallback and
+      # fail on a loaded shared runner.
+      - run: swift test --package-path Core --no-parallel
 
   windows:
     runs-on: windows-latest
