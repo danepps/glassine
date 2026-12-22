@@ -38,7 +38,8 @@ count in the title bar.*
 
 No analytics. The Mac app's only network request is its update check (Sparkle,
 against this repository's feed), and Markdown documents cannot load remote
-images or scripts.
+images or scripts. Highlights and notes carry an author name only if you
+choose one.
 
 ## Features
 
@@ -138,6 +139,10 @@ images or scripts.
   multiple rows with Shift or Command, then Copy (or ⌘C) to copy their quotations,
   notes and page references as Markdown. Export… or File ▸ Export Highlights as
   Markdown… exports every highlight, grouped by page.
+  The first time you highlight, Glassine asks whether to save your name with
+  new highlights and notes, where anyone you send the PDF to can see it. Until
+  you answer, and if you say no, it adds no name. Glassine ▸ Settings… (⌘,)
+  changes the choice; highlights already in a file are left as they are.
   Changes save automatically after 1.5 seconds without another edit. ⌘S saves
   immediately, and closing or quitting saves pending changes before proceeding.
   A failed save keeps the edits and allows the normal Save / Don't Save / Cancel
@@ -263,6 +268,7 @@ Core/                         GlassineCore: the logic both apps share, with its 
   MarkdownHTML.swift          Markdown -> HTML + headings + the print stylesheet
   MarkdownPreview.swift       the self-contained HTML page Finder's Quick Look shows
   Prefs.swift                 UserDefaults-backed settings, recents and reading positions
+  AnnotationAuthor.swift      the author name written, or not, on new highlights
   FileWatcher.swift           vnode watcher behind Markdown auto-refresh
   ReaderPage.swift            PDFPage subclass that draws dark-mode find highlights
   FindController.swift        the find state machine; FindHighlighter.swift its boxes
@@ -274,6 +280,8 @@ Sources/Glassine/             the Mac app (AppKit)
   main.swift                  NSApplication bootstrap
   AppDelegate.swift           launch behavior, menu actions, Folio migration
   DefaultAppPrompt.swift      first-launch offer to open Markdown and PDF files
+  AuthorPrompt.swift          asks once whether to add a name to highlights and notes
+  SettingsWindowController.swift  the Settings window: the author name
   MainMenu.swift              menu bar, built in code
   GlassineDocument.swift      NSDocument wrapper around PDFDocument (PDF or Markdown)
   MarkdownRenderer.swift      offscreen WKWebView + NSPrintOperation that typesets HTML into a PDF

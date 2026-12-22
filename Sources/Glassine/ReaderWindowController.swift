@@ -203,8 +203,12 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         reader.pdfView.onEditHighlightNote = { [weak self] annotation in
             self?.sidebarVC.highlights.editNote(for: annotation)
         }
-        reader.pdfView.onHighlightAdded = { [weak self] annotation in
-            self?.sidebarVC.highlights.refresh(select: annotation)
+        reader.pdfView.onHighlightsAdded = { [weak self] annotations in
+            guard let self else { return }
+            self.sidebarVC.highlights.refresh(select: annotations.first)
+            if let document = self.document as? GlassineDocument, let window = self.window {
+                AuthorPrompt.shared.highlightsAdded(annotations, in: document, window: window)
+            }
         }
         NotificationCenter.default.addObserver(self, selector: #selector(highlightsChanged(_:)),
             name: .glassineHighlightsDidChange, object: document)

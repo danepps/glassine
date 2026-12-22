@@ -100,6 +100,7 @@ public enum Prefs {
         static let windowBlurStrength = "windowBlurStrength"
         static let recentDocuments = "recentDocuments"
         static let recentDocumentsSeeded = "recentDocumentsSeeded"
+        static let annotationAuthor = "annotationAuthor"
     }
 
     /// The key the Mac app's one-time recents seed writes; the seed itself needs
@@ -302,6 +303,22 @@ public enum Prefs {
         set {
             guard markdownFontSizes.contains(newValue) else { return }
             defaults.set(newValue, forKey: Key.markdownFontSize)
+            NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
+        }
+    }
+
+    // MARK: Annotations
+
+    /// Author name for new highlights and notes. No stored value means the
+    /// reader has not been asked; an empty string is their choice of no name.
+    public static var annotationAuthor: AnnotationAuthor {
+        get { defaults.string(forKey: Key.annotationAuthor).map(AnnotationAuthor.init(answer:)) ?? .notAsked }
+        set {
+            if newValue == .notAsked {
+                defaults.removeObject(forKey: Key.annotationAuthor)
+            } else {
+                defaults.set(newValue.name ?? "", forKey: Key.annotationAuthor)
+            }
             NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
         }
     }

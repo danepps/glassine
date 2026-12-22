@@ -140,6 +140,7 @@ extension GlassineDocument {
             guard let first = rects.first else { return nil }
             let bounds = rects.dropFirst().reduce(first) { $0.union($1) }
             let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+            Prefs.annotationAuthor.stamp(annotation)
             annotation.color = color.color
             annotation.quadrilateralPoints = rects.flatMap { rect in
                 let r = rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
@@ -153,6 +154,17 @@ extension GlassineDocument {
         }
         setHighlights(added, present: true, action: "Highlight")
         return added
+    }
+
+    /// The reader has just answered the author question about highlights that
+    /// were made, and perhaps already saved, without a name. This is not an
+    /// undo step of its own: undoing the highlight removes it, and redoing
+    /// brings back the same object, name included.
+    func stampAuthor(_ author: AnnotationAuthor, on annotations: [PDFAnnotation]) {
+        guard author.name != nil else { return }
+        annotations.forEach(author.stamp)
+        guard annotations.contains(where: { $0.page?.document === pdf }) else { return }
+        saveAuthorStamp()
     }
 
     func removeHighlight(_ annotation: PDFAnnotation) {

@@ -75,6 +75,7 @@ enum MainMenu {
         add(menu, "Check for Updates…",
             #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
             target: appDelegate.updaterController)
+        add(menu, "Settings…", #selector(AppDelegate.showSettings(_:)), key: ",", target: appDelegate)
         // Checked once Glassine opens both Markdown and PDF files.
         add(menu, "Make Glassine the Default Reader…",
             #selector(AppDelegate.offerDefaultApp(_:)), target: appDelegate)

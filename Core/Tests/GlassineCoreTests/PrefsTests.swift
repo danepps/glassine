@@ -25,6 +25,20 @@ struct PrefsTests {
         try body()
     }
 
+    @Test("The author name starts unasked, and no name is a stored answer")
+    func annotationAuthor() {
+        withIsolatedDefaults {
+            #expect(Prefs.annotationAuthor == .notAsked)
+            Prefs.annotationAuthor = .name("Sample Reader")
+            #expect(Prefs.annotationAuthor == .name("Sample Reader"))
+            Prefs.annotationAuthor = .noName
+            #expect(Prefs.annotationAuthor == .noName)
+            Prefs.annotationAuthor = .notAsked
+            #expect(Prefs.annotationAuthor == .notAsked)
+            #expect(Prefs.defaults.object(forKey: "annotationAuthor") == nil)
+        }
+    }
+
     @Test("Every key round trips, and the defaults are what they always were")
     func roundTrips() {
         withIsolatedDefaults {

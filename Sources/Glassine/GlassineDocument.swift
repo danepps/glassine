@@ -85,6 +85,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     private var pendingHighlightSave: DispatchWorkItem?
     private var highlightSaveInProgress = false
     private var pdfSavesInProgress = 0
+    /// An author name has been added to highlights since the last write. Kept
+    /// apart from NSDocument's change count, which must keep matching the undo
+    /// stack: counting the name as a change would let undoing an already saved
+    /// highlight bring the count to zero, and the undo would never be saved.
+    private var authorStampUnsaved = false
     private var highlightSaveCompletions: [(Error?) -> Void] = []
     private var pdfSourceByteCount = 0
     /// The exact bytes behind the PDF now displayed; nil for Markdown and once
@@ -175,6 +180,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             pdf = document
             highlightPageCache.removeAll()
             cachedHasHighlights = nil
+            authorStampUnsaved = false
             hasSignatureFields = Self.containsSignatureFields(in: document)
         case .markdown:
             // Only text work here; `pdf` stays nil until the renderer finishes.
@@ -209,6 +215,16 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
+    /// Saves at once rather than after the usual pause: the change count does
+    /// not show this edit, so nothing else would hold a close for it.
+    func saveAuthorStamp() {
+        guard !isClosed else { return }
+        authorStampUnsaved = true
+        flushHighlights { [weak self] error in
+            if let error { self?.presentError(error) }
+        }
+    }
+
     /// Used by the debounce, Command-S and close review. NSDocument still owns
     /// change tracking, undo and coordinated safe writes, but never Versions.
     func flushHighlights(completion: @escaping (Error?) -> Void) {
@@ -216,7 +232,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         pendingHighlightSave = nil
         highlightSaveCompletions.append(completion)
         guard !highlightSaveInProgress else { return }
-        guard kind == .pdf, isDocumentEdited else {
+        guard kind == .pdf, isDocumentEdited || authorStampUnsaved else {
             finishHighlightSave(error: nil)
             return
         }
@@ -241,7 +257,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         highlightSaveInProgress = true
         save(to: url, ofType: UTType.pdf.identifier, for: .saveOperation) { [self] error in
             highlightSaveInProgress = false
-            if error == nil && isDocumentEdited && !isClosed {
+            if error == nil && (isDocumentEdited || authorStampUnsaved) && !isClosed {
                 // If a queued user action changed the document during a save,
                 // a close request must wait until those changes are saved too.
                 flushHighlights { _ in }
@@ -268,8 +284,13 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
                        for saveOperation: NSDocument.SaveOperationType,
                        completionHandler: @escaping (Error?) -> Void) {
         pdfSavesInProgress += 1
+        // Cleared before the bytes are made, so a name added while the write
+        // is still finishing is seen as unsaved.
+        let stampPending = authorStampUnsaved
+        authorStampUnsaved = false
         super.save(to: url, ofType: typeName, for: saveOperation) { [self] error in
             pdfSavesInProgress -= 1
+            if error != nil && stampPending { authorStampUnsaved = true }
             // Save As also writes our own PDF and changes fileURL before this
             // completion. Do not mistake that URL change for an outside edit,
             // or let a save to a former location claim the new file's state.
