@@ -208,6 +208,18 @@ extension MacAppTests {
             // A relative link is resolved against the document's folder.
             ("guide/setup.command", .revealInFinder(file("/x/Docs/guide/setup.command"))),
             ("../Other.md", .openInGlassine(file("/x/Other.md"))),
+            ("https%3A//%5Bx/Other.md", .openInGlassine(file("/x/Docs/https:/[x/Other.md"))),
+            // A file link with no full path names no file. The web addresses
+            // among them crash if they are made file URLs (in a program linked
+            // against an SDK before macOS 26).
+            ("file:", .ignore),
+            ("file://", .ignore),
+            ("file://host", .ignore),
+            ("file:https://exa%ZZmple.com/r.md", .ignore),
+            ("file:http://%5B/r.md", .ignore),
+            ("file:a/b.md", .ignore),
+            ("file:%00", .ignore),
+            ("file://host/x/setup.command", .revealInFinder(file("/x/setup.command"))),
         ]
 
         @Test("Each kind of link gets its action", arguments: 0..<table.count)

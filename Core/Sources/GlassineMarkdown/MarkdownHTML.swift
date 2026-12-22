@@ -477,6 +477,8 @@ public enum MarkdownHTML {
         /// link to the third heading would land on the second.
         private var issued: Set<String> = []
 
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { rebuildingVisit(markup) }
+
         mutating func visitHeading(_ heading: Heading) -> Markup? {
             let index = headings.count
             let title = title(of: heading)
@@ -602,15 +604,29 @@ public enum MarkdownHTML {
         /// twice.
         var bytesLeft: Int
 
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { rebuildingVisit(markup) }
+
         mutating func visitImage(_ image: Image) -> Markup? {
             guard let source = image.source, !source.isEmpty else { return image }
             if let url = URL(string: source), url.scheme != nil { return image }
+            // `URL(string:)` also gives nil for an address it cannot parse,
+            // which must not be taken for a path: Foundation stops the process
+            // when one starting `http://` or `https://` is made a file URL
+            // (in a program linked against an SDK before macOS 26).
+            guard !Self.startsWithScheme(source) else { return image }
 
             let relative = source.removingPercentEncoding ?? source
+            // Decoding can uncover one too. Only the web schemes here: a colon
+            // written `%3A` is how a file called `fig:1.png` is named.
+            guard !Self.isWebAddress(relative) else { return image }
             #if os(Windows)
             // Reject rooted, UNC and drive-qualified paths before any file lookup.
             guard !relative.hasPrefix("/"), !relative.hasPrefix("\\"),
                   !relative.contains(":") else { return image }
+            // Windows allows a path 32,767 characters, and Foundation stops
+            // the process on a longer one instead of reporting it missing.
+            guard baseDirectory.path.utf16.count + relative.utf16.count < 32_000
+            else { return image }
             #endif
             // Symlinks resolved on both sides: "../../secret.png" is not ours to
             // inline, and neither is "link.png" when the link points out of the
@@ -648,9 +664,28 @@ public enum MarkdownHTML {
 
             // What was read, not what the size said.
             bytesLeft -= data.count
-            var copy = image
+            var copy = image.detached
             copy.source = "data:\(mime);base64,\(data.base64EncodedString())"
             return copy
+        }
+
+        /// Whether `source` is written as an address: a letter, then letters,
+        /// digits, `+`, `-` or `.`, then a colon.
+        private static func startsWithScheme(_ source: String) -> Bool {
+            let scheme = source.utf8.prefix {
+                (0x61...0x7A).contains($0 | 0x20) || (0x30...0x39).contains($0)
+                    || $0 == UInt8(ascii: "+") || $0 == UInt8(ascii: "-") || $0 == UInt8(ascii: ".")
+            }
+            guard let first = scheme.first, (0x61...0x7A).contains(first | 0x20),
+                  scheme.endIndex < source.utf8.endIndex else { return false }
+            return source.utf8[scheme.endIndex] == UInt8(ascii: ":")
+        }
+
+        /// Whether `path` is an http or https address, past any leading
+        /// spaces and control characters.
+        private static func isWebAddress(_ path: String) -> Bool {
+            let start = String(path.unicodeScalars.drop { $0.value <= 0x20 }.prefix(6)).lowercased()
+            return start.hasPrefix("http:") || start == "https:"
         }
     }
 
@@ -696,13 +731,13 @@ public enum MarkdownHTML {
                destination.lowercased().hasPrefix("glassine-outline:") {
                 return Text(link.plainText)
             }
-            var copy = link
+            var copy = link.detached
             copy.destination = link.destination?.replacingOccurrences(of: "\"", with: "%22")
             return defaultVisit(copy)
         }
 
         mutating func visitImage(_ image: Image) -> Markup? {
-            var copy = image
+            var copy = image.detached
             copy.source = image.source?.replacingOccurrences(of: "\"", with: "%22")
             copy.title = image.title?.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "\"", with: "&quot;")
@@ -711,7 +746,7 @@ public enum MarkdownHTML {
 
         mutating func visitCodeBlock(_ codeBlock: CodeBlock) -> Markup? {
             guard let language = codeBlock.language else { return codeBlock }
-            var copy = codeBlock
+            var copy = codeBlock.detached
             copy.language = String(language.filter {
                 $0.isASCII && ($0.isLetter || $0.isNumber || "_+#.-".contains($0))
             })
@@ -1388,7 +1423,7 @@ private extension MarkupRewriter {
             // Reached only for an unknown node visited directly, not as a child.
             return (markup as? InlineMarkup).map { Text($0.plainText) }
         }
-        return markup.withUncheckedChildren(failClosedChildren(of: markup))
+        return markup.rebuilt(with: failClosedChildren(of: markup))
     }
 
     private mutating func failClosedChildren(of markup: Markup) -> [Markup] {
