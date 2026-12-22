@@ -477,6 +477,8 @@ public enum MarkdownHTML {
         /// link to the third heading would land on the second.
         private var issued: Set<String> = []
 
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { rebuildingVisit(markup) }
+
         mutating func visitHeading(_ heading: Heading) -> Markup? {
             let index = headings.count
             let title = title(of: heading)
@@ -602,6 +604,8 @@ public enum MarkdownHTML {
         /// twice.
         var bytesLeft: Int
 
+        mutating func defaultVisit(_ markup: Markup) -> Markup? { rebuildingVisit(markup) }
+
         mutating func visitImage(_ image: Image) -> Markup? {
             guard let source = image.source, !source.isEmpty else { return image }
             if let url = URL(string: source), url.scheme != nil { return image }
@@ -648,7 +652,7 @@ public enum MarkdownHTML {
 
             // What was read, not what the size said.
             bytesLeft -= data.count
-            var copy = image
+            var copy = image.detached
             copy.source = "data:\(mime);base64,\(data.base64EncodedString())"
             return copy
         }
@@ -696,13 +700,13 @@ public enum MarkdownHTML {
                destination.lowercased().hasPrefix("glassine-outline:") {
                 return Text(link.plainText)
             }
-            var copy = link
+            var copy = link.detached
             copy.destination = link.destination?.replacingOccurrences(of: "\"", with: "%22")
             return defaultVisit(copy)
         }
 
         mutating func visitImage(_ image: Image) -> Markup? {
-            var copy = image
+            var copy = image.detached
             copy.source = image.source?.replacingOccurrences(of: "\"", with: "%22")
             copy.title = image.title?.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "\"", with: "&quot;")
@@ -711,7 +715,7 @@ public enum MarkdownHTML {
 
         mutating func visitCodeBlock(_ codeBlock: CodeBlock) -> Markup? {
             guard let language = codeBlock.language else { return codeBlock }
-            var copy = codeBlock
+            var copy = codeBlock.detached
             copy.language = String(language.filter {
                 $0.isASCII && ($0.isLetter || $0.isNumber || "_+#.-".contains($0))
             })
@@ -1388,7 +1392,7 @@ private extension MarkupRewriter {
             // Reached only for an unknown node visited directly, not as a child.
             return (markup as? InlineMarkup).map { Text($0.plainText) }
         }
-        return markup.withUncheckedChildren(failClosedChildren(of: markup))
+        return markup.rebuilt(with: failClosedChildren(of: markup))
     }
 
     private mutating func failClosedChildren(of markup: Markup) -> [Markup] {

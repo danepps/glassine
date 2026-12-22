@@ -283,7 +283,7 @@ enum MarkdownFootnotes {
                 }
                 children.append(contentsOf: expand(text))
             }
-            return markup.withUncheckedChildren(children)
+            return markup.rebuilt(with: children)
         }
 
         /// One `Text` node split around the markers it contains.

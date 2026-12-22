@@ -45,8 +45,8 @@ struct MarkdownAutolinker: MarkupRewriter {
         for child in markup.children {
             if let rewritten = visit(child) { children.append(rewritten) }
         }
-        guard markup is InlineContainer else { return markup.withUncheckedChildren(children) }
-        return markup.withUncheckedChildren(linkingTextRuns(children))
+        guard markup is InlineContainer else { return markup.rebuilt(with: children) }
+        return markup.rebuilt(with: linkingTextRuns(children))
     }
 
     /// The children with each run of adjacent `Text` nodes split around the
@@ -146,6 +146,9 @@ struct MarkdownAutolinker: MarkupRewriter {
 
     /// The length of `http://` or `https://` at `index`, in any case.
     private static func schemeLength(_ s: [Unicode.Scalar], at index: Int) -> Int? {
+        // Asked at every character of the document, so the usual answer comes
+        // before any string is built.
+        guard s[index] == "h" || s[index] == "H" else { return nil }
         for scheme in ["http://", "https://"] {
             let length = scheme.unicodeScalars.count
             guard index + length <= s.count else { continue }
