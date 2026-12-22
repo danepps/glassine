@@ -10,29 +10,22 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
+      # The source needs a recent compiler; take the newest Xcode on the image.
+      - name: Select the newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          swift --version
       - run: swift test --package-path Core
 
   windows:
     runs-on: windows-latest
     steps:
+      - uses: compnerd/gha-setup-swift@v0.5.1
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
       - uses: actions/checkout@v6
-      - name: Install the current Swift toolchain
-        shell: pwsh
-        run: |
-          winget install --id Swift.Toolchain --exact --source winget --silent --disable-interactivity --accept-source-agreements --accept-package-agreements
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # The runner process predates the installer. Export the new paths
-          # and SDK settings for subsequent steps.
-          foreach ($scope in 'Machine', 'User') {
-            [Environment]::GetEnvironmentVariable('Path', $scope) -split ';' |
-              Where-Object { $_ -and $_ -notin ($env:Path -split ';') } |
-              Add-Content $env:GITHUB_PATH
-            foreach ($key in 'SDKROOT', 'DEVELOPER_DIR', 'TOOLCHAINS') {
-              $value = [Environment]::GetEnvironmentVariable($key, $scope)
-              if ($value) { "$key=$value" | Add-Content $env:GITHUB_ENV }
-            }
-          }
       - run: swift --version
       - run: swift build --package-path Core
       - run: swift test --package-path Core
