@@ -53,7 +53,7 @@ struct MarkdownHTMLTests {
             }
             searchFrom = range.upperBound
         }
-        #if os(macOS)
+        #if !os(iOS)
         #expect(converted.html.contains("&#160;</a>One</h1>"))
         #else
         #expect(converted.html.contains("<a class=\"fh\" href=\"glassine-outline://0\">One</a></h1>"))
@@ -578,7 +578,7 @@ struct MarkdownHTMLTests {
         #expect(!html.contains("<meta-data>"))
     }
 
-    #if os(macOS)
+    #if !os(iOS)
     @Test("Unterminated and repeated tags are sanitised within a bounded subprocess")
     func tagScanningScales() async {
         await #expect(processExitsWith: .success) {
@@ -832,7 +832,7 @@ struct MarkdownFootnoteTests {
         }
     }
 
-    #if os(macOS)
+    #if !os(iOS)
     @Test("An unclosed run of reference openers is scanned within a bounded subprocess")
     func referenceScanScales() async {
         await #expect(processExitsWith: .success) {
@@ -1061,7 +1061,7 @@ struct MarkdownFootnoteTests {
 @Suite("Markdown heading anchors")
 struct MarkdownHeadingAnchorTests {
 
-    #if os(macOS)
+    #if !os(iOS)
     @Test("Mac outline markers are siblings of the heading's links", arguments: [
         ("[Fully linked](https://example.com)", "<a href=\"https://example.com\">Fully linked</a>"),
         ("[Leading](https://example.com) link", "<a href=\"https://example.com\">Leading</a> link"),
@@ -1173,7 +1173,7 @@ struct MarkdownHeadingAnchorTests {
     @Test("The outline anchor is still inside the heading, after the id")
     func anchorSurvives() {
         let output = html("# One\n\n## Two\n")
-        #if os(macOS)
+        #if !os(iOS)
         #expect(output.contains("<h1 id=\"one\"><a class=\"fh\" href=\"glassine-outline://0\" "))
         #expect(output.contains("&#160;</a>One</h1>"))
         #expect(output.contains("<h2 id=\"two\"><a class=\"fh\" href=\"glassine-outline://1\" "))

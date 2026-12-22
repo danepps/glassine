@@ -461,10 +461,10 @@ public enum MarkdownHTML {
         /// iOS measures the wrapping anchor before printing. Only that output
         /// must skip heading autolinks, because nested links break the anchor.
         var wrapsHeadingContent: Bool {
-            #if os(macOS)
-            return false
-            #else
+            #if os(iOS)
             return includeOutlineLinks
+            #else
+            return false
             #endif
         }
 
