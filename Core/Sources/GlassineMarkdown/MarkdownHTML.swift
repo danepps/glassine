@@ -609,8 +609,16 @@ public enum MarkdownHTML {
         mutating func visitImage(_ image: Image) -> Markup? {
             guard let source = image.source, !source.isEmpty else { return image }
             if let url = URL(string: source), url.scheme != nil { return image }
+            // `URL(string:)` also gives nil for an address it cannot parse,
+            // which must not be taken for a path: Foundation stops the process
+            // when one starting `http://` or `https://` is made a file URL
+            // (in a program linked against an SDK before macOS 26).
+            guard !Self.startsWithScheme(source) else { return image }
 
             let relative = source.removingPercentEncoding ?? source
+            // Decoding can uncover one too. Only the web schemes here: a colon
+            // written `%3A` is how a file called `fig:1.png` is named.
+            guard !Self.isWebAddress(relative) else { return image }
             #if os(Windows)
             // Reject rooted, UNC and drive-qualified paths before any file lookup.
             guard !relative.hasPrefix("/"), !relative.hasPrefix("\\"),
@@ -655,6 +663,25 @@ public enum MarkdownHTML {
             var copy = image.detached
             copy.source = "data:\(mime);base64,\(data.base64EncodedString())"
             return copy
+        }
+
+        /// Whether `source` is written as an address: a letter, then letters,
+        /// digits, `+`, `-` or `.`, then a colon.
+        private static func startsWithScheme(_ source: String) -> Bool {
+            let scheme = source.utf8.prefix {
+                (0x61...0x7A).contains($0 | 0x20) || (0x30...0x39).contains($0)
+                    || $0 == UInt8(ascii: "+") || $0 == UInt8(ascii: "-") || $0 == UInt8(ascii: ".")
+            }
+            guard let first = scheme.first, (0x61...0x7A).contains(first | 0x20),
+                  scheme.endIndex < source.utf8.endIndex else { return false }
+            return source.utf8[scheme.endIndex] == UInt8(ascii: ":")
+        }
+
+        /// Whether `path` is an http or https address, past any leading
+        /// spaces and control characters.
+        private static func isWebAddress(_ path: String) -> Bool {
+            let start = String(path.unicodeScalars.drop { $0.value <= 0x20 }.prefix(6)).lowercased()
+            return start.hasPrefix("http:") || start == "https:"
         }
     }
 

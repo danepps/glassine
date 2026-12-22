@@ -50,6 +50,10 @@ enum LinkPolicy {
     }
 
     private static func fileAction(for url: URL, document: URL?) -> Action {
+        // A `file:` link with no full path (`file:`, `file:https://x`) names no
+        // file. Its path would be read against the app's working directory,
+        // or as a web address, which Foundation can refuse by crashing.
+        guard url.path.hasPrefix("/") else { return .ignore }
         // Without its fragment: Glassine opens files, not places in them.
         let file = URL(fileURLWithPath: url.path).standardizedFileURL
         if let document, file.path == document.standardizedFileURL.path { return .ignore }
