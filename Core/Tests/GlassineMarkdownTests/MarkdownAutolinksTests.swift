@@ -1,7 +1,7 @@
 import Foundation
 import Markdown
 import Testing
-@testable import GlassineCore
+@testable import GlassineMarkdown
 
 @Suite("Markdown autolinks")
 struct MarkdownAutolinksTests {
@@ -277,12 +277,17 @@ struct MarkdownAutolinksTests {
     @Test("Heading and footnote heading word counts use the tree before linking")
     func headingWordCount() {
         let markdown = "## Read https://example.com/a--b---c...d/it's/end now\n\nText.[^1]\n\n[^1]: ## Note https://example.com/n--te"
+        #if canImport(Darwin)
         var expected = 0
         for text in ["Read https://example.com/a\u{2013}b\u{2014}c\u{2026}d/it\u{2019}s/end now ",
                      "Text. ", "Note https://example.com/n\u{2013}te "] {
             text.enumerateSubstrings(in: text.startIndex..<text.endIndex,
                                      options: [.byWords, .localized]) { _, _, _, _ in expected += 1 }
         }
+        #else
+        // Alphanumeric runs in the heading, body and note, counting it's once.
+        let expected = 11 + 1 + 6
+        #endif
         for output in [MarkdownHTML.Output.pdf, .preview] {
             let converted = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil, output: output)
             #expect(converted.stats.words == expected)
@@ -313,17 +318,22 @@ struct MarkdownAutolinksTests {
     func wordCount() {
         // Text the old pipeline counted, as cmark leaves it (smart punctuation
         // applied), with the same separators the collector adds.
+        #if canImport(Darwin)
         func words(_ text: String) -> Int {
             var n = 0
             text.enumerateSubstrings(in: text.startIndex..<text.endIndex,
                                      options: [.byWords, .localized]) { _, _, _, _ in n += 1 }
             return n
         }
+        let expected = words("Read foo_https://example.com/a\u{2013}b now, it\u{2019}s at (https://x.example/y). ")
+            + words("Note https://example.com/n_o\u{2013}te. ")
+        #else
+        // The portable counter splits at underscores and dashes.
+        let expected = 14 + 7
+        #endif
         let markdown = "Read foo_https://example.com/a--b now, it\u{2019}s at (https://x.example/y).[^1]\n\n[^1]: Note https://example.com/n_o--te.\n"
         let converted = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil)
         #expect(hrefs(converted.html).contains("https://example.com/a--b"))
-        let expected = words("Read foo_https://example.com/a\u{2013}b now, it\u{2019}s at (https://x.example/y). ")
-            + words("Note https://example.com/n_o\u{2013}te. ")
         #expect(converted.stats.words == expected)
     }
 

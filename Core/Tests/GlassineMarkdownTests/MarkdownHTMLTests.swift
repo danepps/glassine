@@ -1,7 +1,7 @@
 import Foundation
 import Markdown
 import Testing
-@testable import GlassineCore
+@testable import GlassineMarkdown
 
 @Suite("MarkdownHTML")
 struct MarkdownHTMLTests {
@@ -89,32 +89,6 @@ struct MarkdownHTMLTests {
         #expect(converted.html.contains("https://example.com/x.png"))
     }
 
-    @Test("Identical Markdown beside a different local image hashes differently")
-    func contentHashCoversLocalImages() throws {
-        // Two valid 1×1 PNGs, one red and one blue.
-        let red = try #require(Data(base64Encoded:
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"))
-        let blue = try #require(Data(base64Encoded:
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"))
-        let markdown = Data("![Chart](chart.png)\n".utf8)
-        let first = TempDirectory()
-        let second = TempDirectory()
-        first.write(red, to: "chart.png")
-        second.write(blue, to: "chart.png")
-        let firstMemo = first.write(markdown, to: "memo.md")
-        let secondMemo = second.write(markdown, to: "memo.md")
-
-        let a = try MarkdownDocumentModel.content(of: markdown, url: firstMemo)
-        let b = try MarkdownDocumentModel.content(of: markdown, url: secondMemo)
-        #expect(a.html.contains("data:image/png;base64,"))
-        #expect(a.html != b.html)
-        // Same source bytes, different figure: a reload must not be dropped.
-        #expect(a.hash != b.hash)
-
-        let again = try MarkdownDocumentModel.content(of: markdown, url: firstMemo)
-        #expect(again.hash == a.hash)
-    }
-
     @Test("An image over the 8 MB cap is left as a plain reference")
     func imageSizeCap() {
         let root = TempDirectory()
@@ -163,6 +137,38 @@ struct MarkdownHTMLTests {
         #expect(roomy.html.components(separatedBy: "data:image/png;base64,").count - 1 == 5)
     }
 
+    @Test("The portable image table recognizes only the supported extensions")
+    func portableImageTypes() {
+        let types = [
+            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+            "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
+            "bmp": "image/bmp", "ico": "image/x-icon", "avif": "image/avif"
+        ]
+        for (ext, mime) in types {
+            #expect(MarkdownHTML.portableImageMIMEType(forExtension: ext) == mime)
+            #expect(MarkdownHTML.portableImageMIMEType(forExtension: ext.uppercased()) == mime)
+        }
+        for ext in ["", "pdf", "PDF", "txt", "html", ".png", "pngx"] {
+            #expect(MarkdownHTML.portableImageMIMEType(forExtension: ext) == nil)
+        }
+    }
+
+    @Test("Custom CSS and style discovery use only the supplied folder")
+    func styleFolders() {
+        let first = TempDirectory()
+        let second = TempDirectory()
+        first.write(Data("body { color: red }".utf8), to: "Paper.css")
+        first.write(Data(), to: "Notes.txt")
+        second.write(Data("body { color: blue }".utf8), to: "Paper.css")
+        let id = "custom:Paper"
+        #expect(MarkdownStyle.customStyles(in: first.url).map(\.id) == [id])
+        #expect(MarkdownStyle.css(forID: id, in: first.url) == "body { color: red }")
+        #expect(MarkdownStyle.css(forID: id, in: second.url) == "body { color: blue }")
+        #expect(MarkdownStyle.css(forID: "custom:Missing", in: first.url)
+                == MarkdownHTML.builtInStyle(MarkdownStyle.defaultID))
+        #expect(MarkdownStyle.css(forID: "ink", in: second.url) == MarkdownHTML.builtInStyle("ink"))
+    }
+
     @Test("The reader inlines image and PDF figures, and nothing else")
     func imageTypes() {
         let root = TempDirectory()
@@ -172,7 +178,12 @@ struct MarkdownHTMLTests {
         // A PDF figure is what a pandoc or LaTeX workflow produces, and WebKit
         // draws it in an <img>; it must keep inlining in the reader.
         let figure = MarkdownHTML.body(fromMarkdown: "![fig](figure.pdf)", baseDirectory: root.url)
+        #if canImport(UniformTypeIdentifiers)
         #expect(figure.html.contains("data:application/pdf;base64,"))
+        #else
+        #expect(!figure.html.contains("data:"))
+        #expect(figure.html.contains("figure.pdf"))
+        #endif
 
         // A file that is not drawable is left as its reference, not embedded.
         let text = MarkdownHTML.body(fromMarkdown: "![notes](notes.txt)", baseDirectory: root.url)

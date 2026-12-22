@@ -1,0 +1,32 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    # The source needs the Xcode 27 toolchain, which the macos-latest image lacks.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v6
+      - name: Select Xcode 27.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          swift --version
+      # One test at a time: the find tests time a half-second fallback and
+      # fail on a loaded shared runner.
+      - run: swift test --package-path Core --no-parallel
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: compnerd/gha-setup-swift@v0.5.1
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - uses: actions/checkout@v6
+      - run: swift --version
+      - run: swift build --package-path Core
+      - run: swift test --package-path Core

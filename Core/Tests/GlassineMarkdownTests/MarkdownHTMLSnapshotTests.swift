@@ -1,8 +1,10 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import Testing
 
-@testable import GlassineCore
+@testable import GlassineMarkdown
 
 /// The Mac's HTML must not move. `MarkdownHTML.page` gained a `platformCSS`
 /// parameter in Phase 4 so the iOS app can re-tune four colour variables for a
@@ -22,6 +24,7 @@ import Testing
 /// Markdown document on both platforms.
 struct MarkdownHTMLSnapshotTests {
 
+    #if canImport(CryptoKit)
     private func digest(_ string: String) -> String {
         SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -46,6 +49,8 @@ struct MarkdownHTMLSnapshotTests {
         #expect(digest(snapshot(layout: .pages)) == "80f311e18c42c9b2272ea708eb2d5fc37c27fce93d8ab74c077de0d244631e7d")
         #expect(digest(snapshot(layout: .continuous)) == "f40e4de6901f985b62bd4ae1b7b4db478b4b596cbca6ff1810b3ef34ae3bd8b6")
     }
+
+    #endif
 
     #if os(macOS)
     @Test("Mac heading markers stay out of the text flow, including empty headings")

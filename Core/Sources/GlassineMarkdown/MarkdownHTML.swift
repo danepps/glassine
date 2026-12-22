@@ -1,6 +1,8 @@
 import Foundation
 import Markdown
+#if canImport(UniformTypeIdentifiers)
 import UniformTypeIdentifiers
+#endif
 
 /// How rendered Markdown is laid out: real Letter pages, or one tall page the
 /// reader scrolls through without a break.
@@ -41,13 +43,9 @@ public struct MarkdownStyle: Equatable, Sendable {
         MarkdownStyle(id: "academic", title: "Academic")
     ]
 
-    /// Where custom stylesheets live. `~/Library/Application Support/Glassine/Styles`
-    /// on the Mac; whatever `Prefs.stylesDirectory` is set to elsewhere.
-    public static var folder: URL { Prefs.stylesDirectory }
-
-    /// The `.css` files in that folder, in name order. Read every time the Style
+    /// The `.css` files in the supplied folder, in name order. Read every time the Style
     /// menu opens, so a newly dropped file needs no relaunch.
-    public static func customStyles() -> [MarkdownStyle] {
+    package static func customStyles(in folder: URL) -> [MarkdownStyle] {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants])) ?? []
@@ -62,7 +60,7 @@ public struct MarkdownStyle: Equatable, Sendable {
 
     /// The style layer for an id: a built-in's CSS, or a custom file read from
     /// disk. A custom style whose file has gone away falls back to the default.
-    public static func css(forID id: String) -> String {
+    package static func css(forID id: String, in folder: URL) -> String {
         guard id.hasPrefix(customPrefix) else { return MarkdownHTML.builtInStyle(id) }
         let name = String(id.dropFirst(customPrefix.count))
         let url = folder.appendingPathComponent(name).appendingPathExtension("css")
@@ -73,9 +71,8 @@ public struct MarkdownStyle: Equatable, Sendable {
     }
 }
 
-/// Everything the stylesheet depends on. Resolved from `Prefs` on the main
-/// thread (a custom style's CSS is read from disk here) and then carried around
-/// as a value, so the HTML itself can be built off-main.
+/// Everything the stylesheet depends on, carried as a value so the HTML
+/// can be built off the main thread.
 public struct MarkdownStyling: Equatable, Sendable {
     public var styleID: String
     /// The style layer: the CSS that sets the base layer's variables.
@@ -92,14 +89,6 @@ public struct MarkdownStyling: Equatable, Sendable {
         self.css = css
         self.size = size
         self.layout = layout
-    }
-
-    public static var current: MarkdownStyling {
-        let id = Prefs.markdownStyle
-        return MarkdownStyling(styleID: id,
-                               css: MarkdownStyle.css(forID: id),
-                               size: Prefs.markdownFontSize,
-                               layout: Prefs.markdownLayout)
     }
 
     /// The same styling, paginated: an export is a document to file or print,
@@ -420,10 +409,24 @@ public enum MarkdownHTML {
         collector.visit(document)
         var words = 0
         let text = collector.text
+        #if canImport(Darwin)
         text.enumerateSubstrings(in: text.startIndex..<text.endIndex,
                                  options: [.byWords, .localized]) { _, _, _, _ in
             words += 1
         }
+        #else
+        // Corelibs Foundation lacks .byWords. Count runs of Unicode letters
+        // and numbers, keeping contractions together.
+        var inWord = false
+        for character in text {
+            if character.isLetter || character.isNumber {
+                if !inWord { words += 1 }
+                inWord = true
+            } else if character != "'" && character != "’" {
+                inWord = false
+            }
+        }
+        #endif
         return MarkdownStats(words: words)
     }
 
@@ -555,6 +558,31 @@ public enum MarkdownHTML {
 
     // MARK: Images
 
+    // Kept available on Apple platforms too so the same table is tested everywhere.
+    static func portableImageMIMEType(forExtension ext: String) -> String? {
+        switch ext.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "svg": return "image/svg+xml"
+        case "bmp": return "image/bmp"
+        case "ico": return "image/x-icon"
+        case "avif": return "image/avif"
+        default: return nil
+        }
+    }
+
+    private static func imageMIMEType(forExtension ext: String) -> String? {
+        #if canImport(UniformTypeIdentifiers)
+        guard let type = UTType(filenameExtension: ext),
+              type.conforms(to: .image) || type.conforms(to: .pdf) else { return nil }
+        return type.preferredMIMEType
+        #else
+        return portableImageMIMEType(forExtension: ext)
+        #endif
+    }
+
     /// Rewrites relative image sources that point inside the document's own
     /// folder into `data:` URIs. Remote sources are left alone and the CSP then
     /// keeps them from loading, so a render never touches the network.
@@ -579,13 +607,25 @@ public enum MarkdownHTML {
             if let url = URL(string: source), url.scheme != nil { return image }
 
             let relative = source.removingPercentEncoding ?? source
+            #if os(Windows)
+            // Reject rooted, UNC and drive-qualified paths before any file lookup.
+            guard !relative.hasPrefix("/"), !relative.hasPrefix("\\"),
+                  !relative.contains(":") else { return image }
+            #endif
             // Symlinks resolved on both sides: "../../secret.png" is not ours to
             // inline, and neither is "link.png" when the link points out of the
             // folder. (Resolving both also keeps /tmp and /private/tmp agreeing.)
             let folder = baseDirectory.resolvingSymlinksInPath()
             let resolved = URL(fileURLWithPath: relative, relativeTo: baseDirectory)
                 .standardizedFileURL.resolvingSymlinksInPath()
+            #if os(Windows)
+            // File system paths can use backslashes on Windows.
+            let components = folder.pathComponents
+            guard !components.isEmpty, resolved.pathComponents.starts(with: components)
+            else { return image }
+            #else
             guard resolved.path.hasPrefix(folder.path + "/") else { return image }
+            #endif
 
             let limit = min(Self.sizeCap, bytesLeft)
             // Only a regular file, and only something WebKit can draw in an
@@ -596,9 +636,7 @@ public enum MarkdownHTML {
                       forKeys: [.fileSizeKey, .isRegularFileKey]),
                   values.isRegularFile == true,
                   let size = values.fileSize, size <= limit,
-                  let type = UTType(filenameExtension: resolved.pathExtension),
-                  type.conforms(to: .image) || type.conforms(to: .pdf),
-                  let mime = type.preferredMIMEType,
+                  let mime = MarkdownHTML.imageMIMEType(forExtension: resolved.pathExtension),
                   let file = try? FileHandle(forReadingFrom: resolved)
             else { return image }
             defer { try? file.close() }

@@ -1,22 +1,19 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// GlassineCore: the portable half of Glassine -- Markdown conversion,
-// preferences, the file watcher, and the reader logic (find, outline, reading
-// position and progress, the render queue, the recents model) that the Mac app
-// and the iOS app both drive. Nothing here imports AppKit or UIKit; the two
-// places a platform differs are behind `#if canImport(UIKit)` or a hook.
-//
-// A separate package directory rather than a second target in the root
-// manifest, so Sparkle (a macOS-only binary xcframework) never enters an iOS
-// build graph.
+// Keep the reader separate from the root package so Sparkle never enters an
+// iOS build. The converter and its C interface also build on non-Apple hosts.
+let markdown = Target.Dependency.product(name: "Markdown", package: "swift-markdown")
+let strictConcurrency: [SwiftSetting] = [.unsafeFlags(["-strict-concurrency=complete"])]
+
 let package = Package(
     name: "GlassineCore",
     // `.iOS(.v18)` needs tools-version 6.0; the string form says the same thing
     // and keeps this manifest on 5.9, like the root's.
     platforms: [.macOS(.v14), .iOS("18.0")],
     products: [
-        .library(name: "GlassineCore", targets: ["GlassineCore"])
+        .library(name: "GlassineMarkdown", targets: ["GlassineMarkdown"]),
+        .library(name: "GlassineMarkdownC", type: .dynamic, targets: ["GlassineMarkdownC"])
     ],
     dependencies: [
         // Pinned by revision: swift-markdown's own manifest depends on
@@ -30,22 +27,39 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "GlassineCore",
-            dependencies: [
-                .product(name: "Markdown", package: "swift-markdown")
-            ],
-            path: "Sources/GlassineCore",
-            swiftSettings: [
-                // Core is held to a stricter standard than the app that
-                // consumes it: the iOS target starts concurrency-clean, and
-                // anything shared has to be safe for both.
-                .unsafeFlags(["-strict-concurrency=complete"])
-            ]
+            name: "GlassineMarkdown",
+            dependencies: [markdown],
+            path: "Sources/GlassineMarkdown",
+            swiftSettings: strictConcurrency
+        ),
+        .target(
+            name: "GlassineMarkdownC",
+            dependencies: ["GlassineMarkdown"],
+            path: "Sources/GlassineMarkdownC",
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
-            name: "GlassineCoreTests",
-            dependencies: ["GlassineCore"],
-            path: "Tests/GlassineCoreTests"
+            name: "GlassineMarkdownTests",
+            dependencies: ["GlassineMarkdown", "GlassineMarkdownC", markdown],
+            path: "Tests/GlassineMarkdownTests"
         )
     ]
 )
+
+// The manifest runs on the Mac for both macOS and iOS builds.
+#if os(macOS)
+package.products.append(.library(name: "GlassineCore", targets: ["GlassineCore"]))
+package.targets += [
+    .target(
+        name: "GlassineCore",
+        dependencies: ["GlassineMarkdown"],
+        path: "Sources/GlassineCore",
+        swiftSettings: strictConcurrency
+    ),
+    .testTarget(
+        name: "GlassineCoreTests",
+        dependencies: ["GlassineCore", markdown],
+        path: "Tests/GlassineCoreTests"
+    )
+]
+#endif
