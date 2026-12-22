@@ -536,6 +536,15 @@ struct PrefsTests {
         #expect(MarkdownStyle.css(forID: "custom:Missing")
                 == MarkdownHTML.builtInStyle(MarkdownStyle.defaultID))
         #expect(MarkdownStyle.folder == directory.url)
+
+        withIsolatedDefaults {
+            Prefs.markdownStyle = "custom:Zebra"
+            Prefs.markdownFontSize = 14
+            Prefs.markdownLayout = .continuous
+            let expected = MarkdownStyling(styleID: "custom:Zebra", css: "body { color: red }",
+                                           size: 14, layout: .continuous)
+            #expect(MarkdownStyling.current == expected)
+        }
     }
 
     @Test("RecentsModel.detailText reports the folder and the saved page")

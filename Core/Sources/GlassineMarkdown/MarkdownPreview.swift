@@ -7,8 +7,10 @@ public enum MarkdownPreview {
     public static let maximumFileSize = 2 * 1024 * 1024
 
     public static func html(for url: URL) throws -> Data {
+        #if canImport(Darwin)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        #endif
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: url])
