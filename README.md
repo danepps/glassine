@@ -143,6 +143,9 @@ choose one.
   new highlights and notes, where anyone you send the PDF to can see it. Until
   you answer, and if you say no, it adds no name. Glassine ▸ Settings… (⌘,)
   changes the choice; highlights already in a file are left as they are.
+  Edit ▸ Remove Author Names from Annotations… takes the names off every
+  annotation in the open PDF, whoever made it, and keeps the annotations. It
+  does not change the document's own author or other properties.
   Changes save automatically after 1.5 seconds without another edit. ⌘S saves
   immediately, and closing or quitting saves pending changes before proceeding.
   A failed save keeps the edits and allows the normal Save / Don't Save / Cancel
@@ -280,6 +283,7 @@ Sources/Glassine/             the Mac app (AppKit)
   main.swift                  NSApplication bootstrap
   AppDelegate.swift           launch behavior, menu actions, Folio migration
   DefaultAppPrompt.swift      first-launch offer to open Markdown and PDF files
+  AuthorNameRemoval.swift     removes the author from every annotation in a PDF
   AuthorPrompt.swift          asks once whether to add a name to highlights and notes
   SettingsWindowController.swift  the Settings window: the author name
   MainMenu.swift              menu bar, built in code

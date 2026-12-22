@@ -146,6 +146,7 @@ enum MainMenu {
             add(highlightColors, color.title, #selector(ReaderPDFView.highlightSelection(_:)), tag: color.rawValue)
         }
         menu.addItem(submenu(highlightColors))
+        add(menu, "Remove Author Names from Annotations…", #selector(GlassineDocument.removeAuthorNames(_:)))
         menu.addItem(.separator())
         add(menu, "Find…", #selector(ReaderWindowController.focusSearch(_:)), key: "f")
         add(menu, "Find Next", #selector(ReaderWindowController.findNext(_:)), key: "g")

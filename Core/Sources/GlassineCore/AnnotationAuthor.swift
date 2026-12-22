@@ -29,8 +29,26 @@ public enum AnnotationAuthor: Equatable, Sendable {
     /// to a page. Only for new annotations: one that is recoloured, given a
     /// note, or put back by undo keeps the author it already has.
     public func stamp(_ annotation: PDFAnnotation) {
-        // Assigning nil removes the entry PDFKit made in the initializer, and
-        // neither adding to a page nor saving puts it back.
-        annotation.userName = name
+        // Removing the entry PDFKit made in the initializer is enough: neither
+        // adding to a page nor saving puts it back.
+        annotation.authorEntry = name
+    }
+}
+
+extension PDFAnnotation {
+    /// The author entry exactly as stored: nil when there is none, "" when it
+    /// is there but blank. Always nil for a form field, whose `/T` is the
+    /// field's name; setting it does nothing there.
+    ///
+    /// Not `userName`: on an annotation read from a file, assigning nil to
+    /// that leaves `/T` in the saved bytes of pop-ups and carets while
+    /// reading back as nil (macOS 27.2).
+    public var authorEntry: String? {
+        get { type == "Widget" ? nil : value(forAnnotationKey: .textLabel) as? String }
+        set {
+            guard type != "Widget" else { return }
+            if let newValue { setValue(newValue, forAnnotationKey: .textLabel) }
+            else { removeValue(forAnnotationKey: .textLabel) }
+        }
     }
 }

@@ -163,6 +163,7 @@ extension GlassineDocument {
     func stampAuthor(_ author: AnnotationAuthor, on annotations: [PDFAnnotation]) {
         guard author.name != nil else { return }
         annotations.forEach(author.stamp)
+        cachedHasAuthorNames = nil
         guard annotations.contains(where: { $0.page?.document === pdf }) else { return }
         saveAuthorStamp()
     }
@@ -219,6 +220,7 @@ extension GlassineDocument {
         }
         undoManager?.setActionName(action)
         cachedHasHighlights = nil
+        cachedHasAuthorNames = nil
         for item in items {
             highlightPageCache.removeValue(forKey: ObjectIdentifier(item.page))
             if present { item.page.addAnnotation(item.annotation) }

@@ -122,6 +122,8 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     /// validation runs every time a menu opens and must not walk every page's
     /// annotations; adding, removing and rereading highlights reset it.
     var cachedHasHighlights: Bool?
+    /// The same for annotations of any kind that name an author.
+    var cachedHasAuthorNames: Bool?
 
     override class var autosavesInPlace: Bool { false }
     override class var preservesVersions: Bool { false }
@@ -180,6 +182,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             pdf = document
             highlightPageCache.removeAll()
             cachedHasHighlights = nil
+            cachedHasAuthorNames = nil
             authorStampUnsaved = false
             hasSignatureFields = Self.containsSignatureFields(in: document)
         case .markdown:
@@ -800,6 +803,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(exportAsPDF(_:)) { return pdf != nil }
         if item.action == #selector(exportHighlightsAsMarkdown(_:)) { return hasHighlights && canCopyText }
+        if item.action == #selector(removeAuthorNames(_:)) { return canEditHighlights && hasAuthorNames }
         if item.action == #selector(save(_:)) || item.action == #selector(saveAs(_:)) {
             return canEditHighlights
         }
