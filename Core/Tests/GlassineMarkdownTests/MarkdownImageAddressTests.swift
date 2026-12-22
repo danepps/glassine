@@ -32,6 +32,12 @@ struct MarkdownImageAddressTests {
         ("encoded line break in the host", "https%3A//a%0Ab/r.png"),
         ("NUL in the host", "https%3A//a%00b/r.png"),
         ("NUL in a path", "a%00b.png"),
+        ("NUL first in a path", "%00b.png"),
+        // Either side of the longest path Windows allows, 32,767 characters:
+        // Foundation there stops the process on a longer one.
+        ("path under the Windows limit", String(repeating: "a", count: 31_000) + ".png"),
+        ("path at the Windows limit", String(repeating: "a", count: 32_700) + ".png"),
+        ("path over the Windows limit", String(repeating: "a", count: 33_000) + ".png"),
         ("very long address", "https://[" + String(repeating: "a", count: 200_000)),
         ("very long path", String(repeating: "a", count: 200_000) + ".png"),
         ("protocol-relative", "//[x/r.png")

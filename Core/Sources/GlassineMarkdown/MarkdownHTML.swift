@@ -623,6 +623,10 @@ public enum MarkdownHTML {
             // Reject rooted, UNC and drive-qualified paths before any file lookup.
             guard !relative.hasPrefix("/"), !relative.hasPrefix("\\"),
                   !relative.contains(":") else { return image }
+            // Windows allows a path 32,767 characters, and Foundation stops
+            // the process on a longer one instead of reporting it missing.
+            guard baseDirectory.path.utf16.count + relative.utf16.count < 32_000
+            else { return image }
             #endif
             // Symlinks resolved on both sides: "../../secret.png" is not ours to
             // inline, and neither is "link.png" when the link points out of the
