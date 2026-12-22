@@ -1,6 +1,3 @@
-#if canImport(CryptoKit)
-import CryptoKit
-#endif
 import Foundation
 import Testing
 
@@ -24,9 +21,8 @@ import Testing
 /// Markdown document on both platforms.
 struct MarkdownHTMLSnapshotTests {
 
-    #if canImport(CryptoKit)
     private func digest(_ string: String) -> String {
-        SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
+        PortableSHA256.hexDigest(of: string.utf8)
     }
 
     /// One page per built-in style, both layouts, at a fixed size, hashed.
@@ -50,9 +46,7 @@ struct MarkdownHTMLSnapshotTests {
         #expect(digest(snapshot(layout: .continuous)) == "f40e4de6901f985b62bd4ae1b7b4db478b4b596cbca6ff1810b3ef34ae3bd8b6")
     }
 
-    #endif
-
-    #if os(macOS)
+    #if !os(iOS)
     @Test("Mac heading markers stay out of the text flow, including empty headings")
     func headingMarkerHTML() {
         let markdown = "# Supercalifragilisticexpialidocious\n\n# Short\n\n#\n"
