@@ -75,6 +75,7 @@ enum MainMenu {
         add(menu, "Check for Updates…",
             #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
             target: appDelegate.updaterController)
+        add(menu, "Settings…", #selector(AppDelegate.showSettings(_:)), key: ",", target: appDelegate)
         // Checked once Glassine opens both Markdown and PDF files.
         add(menu, "Make Glassine the Default Reader…",
             #selector(AppDelegate.offerDefaultApp(_:)), target: appDelegate)
@@ -145,6 +146,7 @@ enum MainMenu {
             add(highlightColors, color.title, #selector(ReaderPDFView.highlightSelection(_:)), tag: color.rawValue)
         }
         menu.addItem(submenu(highlightColors))
+        add(menu, "Remove Author Names from Annotations…", #selector(GlassineDocument.removeAuthorNames(_:)))
         menu.addItem(.separator())
         add(menu, "Find…", #selector(ReaderWindowController.focusSearch(_:)), key: "f")
         add(menu, "Find Next", #selector(ReaderWindowController.findNext(_:)), key: "g")

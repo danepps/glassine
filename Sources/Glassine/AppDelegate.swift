@@ -80,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.activate()
         Prefs.seedRecentDocumentsIfNeeded()
         observeDocumentWindows()
+        AuthorPrompt.shared.isEnabled = true
         // A file double-clicked in the Finder arrives as its own Apple Event,
         // which can be delivered either side of this method and opens its
         // document asynchronously. Checking after a beat, rather than now, is
@@ -180,6 +181,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func showRecentsIfNoDocuments() {
         guard !isTerminating, !ReaderWindowController.anyWindowIsOpen else { return }
         RecentsWindowController.shared.show()
+    }
+
+    // MARK: Settings
+
+    @MainActor
+    @objc func showSettings(_ sender: Any?) {
+        SettingsWindowController.shared.show()
     }
 
     // MARK: About and acknowledgments

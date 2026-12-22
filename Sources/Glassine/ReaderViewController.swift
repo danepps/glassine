@@ -13,15 +13,17 @@ final class ReaderPDFView: PDFView {
     var onReaderModeZoomToFit: (() -> Void)?
     var onReaderModeManualZoom: (() -> Void)?
     weak var highlightDocument: GlassineDocument?
-    var onHighlightAdded: ((PDFAnnotation) -> Void)?
+    /// Called for a highlight the reader made, with one annotation per page.
+    var onHighlightsAdded: (([PDFAnnotation]) -> Void)?
     var onEditHighlightNote: ((PDFAnnotation) -> Void)?
 
     @objc func highlightSelection(_ sender: Any?) {
         guard let selection = currentSelection,
               let color = HighlightColor(rawValue: (sender as? NSMenuItem)?.tag ?? 0),
-              let first = highlightDocument?.addHighlight(selection: selection, color: color).first else { return }
+              let added = highlightDocument?.addHighlight(selection: selection, color: color),
+              !added.isEmpty else { return }
         setCurrentSelection(nil, animate: false)
-        onHighlightAdded?(first.annotation)
+        onHighlightsAdded?(added.map(\.annotation))
     }
 
     @objc func removeClickedHighlight(_ sender: NSMenuItem) {
@@ -462,10 +464,11 @@ final class ReaderPDFView: PDFView {
                       self.document === owner.pdf else { return }
                 if let annotation {
                     owner.recolorHighlight(annotation, color: color.color)
-                } else if let selection,
-                          let first = owner.addHighlight(selection: selection, color: color).first {
+                } else if let selection {
+                    let added = owner.addHighlight(selection: selection, color: color)
+                    guard !added.isEmpty else { return }
                     self.setCurrentSelection(nil, animate: false)
-                    self.onHighlightAdded?(first.annotation)
+                    self.onHighlightsAdded?(added.map(\.annotation))
                 }
             }
         return item
