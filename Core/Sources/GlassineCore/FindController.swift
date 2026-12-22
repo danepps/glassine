@@ -114,8 +114,22 @@ public final class FindController: FindSink {
     /// running total in `countText`.
     private static let highlightBatchDelay: TimeInterval = 0.15
 
-    public init(document: PDFDocument? = nil) {
+    /// Runs a closure on the main actor after a delay. The two timers above go
+    /// through it, so a test can move time itself instead of sleeping on a
+    /// main thread that other tests keep busy.
+    typealias Scheduler = @MainActor (_ delay: TimeInterval,
+                                      _ work: @escaping @MainActor @Sendable () -> Void) -> Void
+    private let schedule: Scheduler
+
+    public convenience init(document: PDFDocument? = nil) {
+        self.init(document: document) { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { work() }
+        }
+    }
+
+    init(document: PDFDocument?, schedule: @escaping Scheduler) {
         self.document = document
+        self.schedule = schedule
     }
 
     // MARK: Starting and stopping
@@ -193,8 +207,7 @@ public final class FindController: FindSink {
     private func armCancellationFallback() {
         cancellationToken &+= 1
         let token = cancellationToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cancelledFindFallback) {
-            [weak self] in
+        schedule(Self.cancelledFindFallback) { [weak self] in
             guard let self, self.isAwaitingCancelledFindEnd,
                   self.cancellationToken == token else { return }
             self.isAwaitingCancelledFindEnd = false
@@ -311,7 +324,7 @@ public final class FindController: FindSink {
     private func scheduleHighlightRefresh() {
         guard !highlightRefreshPending else { return }
         highlightRefreshPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.highlightBatchDelay) { [weak self] in
+        schedule(Self.highlightBatchDelay) { [weak self] in
             guard let self else { return }
             self.highlightRefreshPending = false
             // findDidEnd has already applied the final set and the exact count

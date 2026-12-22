@@ -114,6 +114,33 @@ final class ProbeDocument: PDFDocument {
     }
 }
 
+/// A clock the test moves by hand, in place of the main queue's timers. A
+/// timer runs when `advance` reaches its deadline and at no other moment, so
+/// 'just before' and 'just after' mean the same on a busy machine as on an
+/// idle one. Whole milliseconds, so that deadlines compare exactly.
+@MainActor
+final class ManualClock {
+    private var now = 0
+    private var timers: [(due: Int, work: @MainActor () -> Void)] = []
+
+    func schedule(_ delay: TimeInterval, _ work: @escaping @MainActor @Sendable () -> Void) {
+        timers.append((now + Int((delay * 1000).rounded()), work))
+    }
+
+    /// Moves the clock on, running what falls due in order of deadline, timers
+    /// armed along the way included.
+    func advance(milliseconds: Int) {
+        let end = now + milliseconds
+        while let next = timers.indices.filter({ timers[$0].due <= end })
+            .min(by: { (timers[$0].due, $0) < (timers[$1].due, $1) }) {
+            let timer = timers.remove(at: next)
+            now = timer.due
+            timer.work()
+        }
+        now = end
+    }
+}
+
 func makeProbeDocument() -> ProbeDocument {
     let data = makeTextPDFData(pages: (0..<3).map {
         "alpha beta gamma delta omega page \($0)"
@@ -136,7 +163,7 @@ struct FindControllerTests {
         })
     }
 
-    private func settle(_ controller: FindController, timeout: TimeInterval = 5) async {
+    private func settle(_ controller: FindController, timeout: TimeInterval = 60) async {
         let deadline = Date().addingTimeInterval(timeout)
         while controller.findInProgress && Date() < deadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
@@ -339,11 +366,12 @@ struct FindControllerTests {
     }
 
     @Test("The 0.5 s fallback starts the replacement when no end callback arrives")
-    func fallbackTimerFires() async {
+    func fallbackTimerFires() {
         let document = makeDocument()
         let forwarder = FindForwarder()
         document.delegate = forwarder
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
         forwarder.sink = nil     // PDFKit's end callback never reaches us
@@ -353,13 +381,32 @@ struct FindControllerTests {
         #expect(controller.isAwaitingCancelledFindEnd)
         #expect(controller.pendingQuery == "omega")
 
-        // Still waiting well before the fallback.
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        // Still waiting right up to the fallback.
+        clock.advance(milliseconds: 499)
         #expect(controller.isAwaitingCancelledFindEnd)
 
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        clock.advance(milliseconds: 1)
         #expect(controller.isAwaitingCancelledFindEnd == false)
         #expect(controller.pendingQuery == nil)
+        document.cancelFindString()
+    }
+
+    /// The timer the app uses, which the manual clock stands in for elsewhere.
+    /// A busy machine can make it late but never early, so only the lower
+    /// bound is checked; the upper one is a limit on a test that has failed.
+    @Test("The real fallback timer fires, and not before its 0.5 s")
+    func realFallbackTimerFires() async {
+        let document = makeProbeDocument()
+        let controller = FindController(document: document)
+        controller.startFind("alpha")
+        let armed = ContinuousClock.now
+        controller.startFind("beta")
+        while controller.isAwaitingCancelledFindEnd, ContinuousClock.now - armed < .seconds(60) {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(ContinuousClock.now - armed >= .milliseconds(500))
+        #expect(!controller.isAwaitingCancelledFindEnd)
+        #expect(document.started == ["alpha", "beta"])
     }
 
     @Test("A document swap clears the matches but keeps the query")
@@ -404,9 +451,10 @@ struct FindControllerTests {
     }
 
     @Test("The running total is batched, and the final count is exact")
-    func runningTotalIsBatched() async {
+    func runningTotalIsBatched() {
         let document = makeProbeDocument()
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
         let hit = document.firstMatch("alpha")
@@ -418,7 +466,7 @@ struct FindControllerTests {
         for _ in 0..<5_000 { controller.findDidMatch(hit) }
         #expect(delegate.counts == ["", "1 found…"])
 
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        clock.advance(milliseconds: 300)
         #expect(controller.countText == "5000 found…")
         #expect(delegate.counts.count == 3)
 
@@ -431,7 +479,7 @@ struct FindControllerTests {
         #expect(controller.countText == "5 of 5001")
         // The batch armed by the last hit lands after the end and changes nothing.
         let settled = delegate.counts.count
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        clock.advance(milliseconds: 300)
         #expect(delegate.counts.count == settled)
         #expect(controller.countText == "5 of 5001")
     }
@@ -440,11 +488,12 @@ struct FindControllerTests {
 
     @Test("A cancellation end starts the replacement once without reporting no matches",
           arguments: [false, true])
-    func replacementStartsAtCancellationEnd(synchronous: Bool) async {
+    func replacementStartsAtCancellationEnd(synchronous: Bool) {
         let document = makeProbeDocument()
         let staleHit = document.firstMatch("alpha")
         let newHit = document.firstMatch("beta")
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
         document.onCancel = { [weak controller] in
@@ -493,7 +542,7 @@ struct FindControllerTests {
 
         // Past the fallback deadline, the replacement is still the same search
         // with the same result, rather than a second begin or a renewed wait.
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        clock.advance(milliseconds: 800)
         #expect(document.started == ["alpha", "beta"])
         #expect(!controller.isAwaitingCancelledFindEnd)
         #expect(controller.pendingQuery == nil)
@@ -524,7 +573,7 @@ struct FindControllerTests {
         // No run-loop turn in between, so PDFKit is still searching for the
         // first query when the second arrives: the path a typed query takes.
         controller.startFind("omega")
-        await settle(controller, timeout: 10)
+        await settle(controller)
 
         #expect(controller.findInProgress == false)
         #expect(document.isFinding == false)
@@ -535,10 +584,11 @@ struct FindControllerTests {
     }
 
     @Test("A missing cancellation end starts the replacement once at the fallback")
-    func replacementStartsWithoutCancellationEnd() async {
+    func replacementStartsWithoutCancellationEnd() {
         let document = makeProbeDocument()
         let staleHit = document.firstMatch("alpha")
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
 
@@ -547,12 +597,12 @@ struct FindControllerTests {
         controller.findDidMatch(staleHit)
         #expect(controller.matches.isEmpty)
         #expect(controller.countText == "")
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        clock.advance(milliseconds: 499)
         #expect(document.started == ["alpha"])
         #expect(controller.isAwaitingCancelledFindEnd)
         #expect(controller.pendingQuery == "beta")
 
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        clock.advance(milliseconds: 1)
         #expect(document.started == ["alpha", "beta"])
         #expect(document.cancelCount == 1)
         #expect(!controller.isAwaitingCancelledFindEnd)
@@ -565,9 +615,10 @@ struct FindControllerTests {
 
     @Test("Three rapid queries preserve only the latest search state",
           arguments: [false, true])
-    func threeRapidQueries(synchronous: Bool) async {
+    func threeRapidQueries(synchronous: Bool) {
         let document = makeProbeDocument()
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
         if synchronous {
@@ -595,7 +646,7 @@ struct FindControllerTests {
         #expect(!delegate.counts.contains("No matches"))
         #expect(delegate.updates.isEmpty)
 
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        clock.advance(milliseconds: 800)
         #expect(document.started == expected)
         #expect(controller.findInProgress)
         #expect(controller.countText == "")
@@ -640,14 +691,15 @@ struct FindControllerTests {
     }
 
     @Test("Closing retires the pending query even if PDFKit never reports its end")
-    func stopRetiresCancellationFallback() async {
+    func stopRetiresCancellationFallback() {
         let document = makeProbeDocument()
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         controller.startFind("alpha")
         controller.startFind("beta")
         controller.stop()
 
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        clock.advance(milliseconds: 800)
         #expect(document.started == ["alpha"])
         #expect(controller.pendingQuery == nil)
         #expect(!controller.isAwaitingCancelledFindEnd)
@@ -656,10 +708,11 @@ struct FindControllerTests {
 
     @Test("Closing ignores synchronous cancellation callbacks and queued highlight updates",
           arguments: [false, true])
-    func stopIgnoresReentrantCancellation(pendingReplacement: Bool) async {
+    func stopIgnoresReentrantCancellation(pendingReplacement: Bool) {
         let document = makeProbeDocument()
         let hit = document.firstMatch("alpha")
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
         controller.startFind("alpha")
@@ -692,7 +745,7 @@ struct FindControllerTests {
 
         controller.stop()
         #expect(document.cancelCount == (pendingReplacement ? 2 : 1))
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        clock.advance(milliseconds: 300)
         #expect(controller.matches.isEmpty)
         #expect(controller.countText == "")
         #expect(delegate.shown == shown)
@@ -758,10 +811,11 @@ struct FindControllerTests {
     }
 
     @Test("The fallback timer of a cancellation that was reset cannot fire into the next one")
-    func staleFallbackTimerIsRetired() async {
+    func staleFallbackTimerIsRetired() {
         let document = makeProbeDocument()
         let replacement = makeProbeDocument()
-        let controller = FindController(document: document)
+        let clock = ManualClock()
+        let controller = FindController(document: document, schedule: clock.schedule)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
 
@@ -775,19 +829,19 @@ struct FindControllerTests {
 
         // 0.4 s in, a fresh search on the replacement is cancelled in its turn,
         // so the controller is waiting again when fallback #1 comes due.
-        try? await Task.sleep(nanoseconds: 400_000_000)
+        clock.advance(milliseconds: 400)
         controller.startFind("gamma")
         controller.startFind("delta")           // arms fallback #2, due at 0.9 s
         #expect(controller.pendingQuery == "delta")
 
         // 0.6 s: fallback #1 has come and gone and must have done nothing.
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        clock.advance(milliseconds: 200)
         #expect(controller.isAwaitingCancelledFindEnd)
         #expect(controller.pendingQuery == "delta")
         #expect(replacement.started == ["gamma"])
 
         // 1.1 s: fallback #2, the one that belongs to this wait, has run.
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        clock.advance(milliseconds: 500)
         #expect(controller.isAwaitingCancelledFindEnd == false)
         #expect(replacement.started == ["gamma", "delta"])
     }
