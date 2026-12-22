@@ -115,8 +115,10 @@ public final class FindController: FindSink {
     private static let highlightBatchDelay: TimeInterval = 0.15
 
     /// Runs a closure on the main actor after a delay. The two timers above go
-    /// through it, so a test can move time itself instead of sleeping on a
-    /// main thread that other tests keep busy.
+    /// through it, so a test can move time itself. A test that slept instead
+    /// could wake after a timer due later than it: a sleeping task resumes
+    /// through Swift's shared pool of threads, which other tests can fill,
+    /// and the main queue's timers do not.
     typealias Scheduler = @MainActor (_ delay: TimeInterval,
                                       _ work: @escaping @MainActor @Sendable () -> Void) -> Void
     private let schedule: Scheduler
