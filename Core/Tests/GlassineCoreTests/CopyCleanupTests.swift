@@ -454,4 +454,23 @@ struct CopyCleanupTests {
                 == "first line second line")
         #expect(CopyCleanup.text("see the \u{FFFC} figure") == "see the figure")
     }
+
+    // MARK: Ligatures
+
+    @Test("A ligature the file records as one character is copied as its letters")
+    func takesLigaturesApart() {
+        let lines = ColumnLayout()
+            .add("An o\u{FB03}cial o\u{FB00}er to \u{FB01}nish the wa\u{FB04}es on the e\u{FB03}-")
+            .add("cient \u{FB02}ight.", width: 60).lines
+        #expect(CopyCleanup.text(lines: lines, isWord: { $0 == "efficient" })
+                == "An official offer to finish the waffles on the efficient flight.")
+        #expect(CopyCleanup.text("o\u{FB03}cial\nbu\u{FB00}er") == "official buffer")
+    }
+
+    @Test("Only ligatures are taken apart, not other compatibility characters")
+    func leavesOtherCharactersAlone() {
+        #expect(JoinedLetters.apart("\u{FB05}\u{FB06}") == "stst")
+        let kept = "x² ½ № Ａ œ æ ĳ e\u{301}"
+        #expect(Array(JoinedLetters.apart(kept).unicodeScalars) == Array(kept.unicodeScalars))
+    }
 }
