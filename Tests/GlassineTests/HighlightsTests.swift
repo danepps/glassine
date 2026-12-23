@@ -9,7 +9,10 @@ import UniformTypeIdentifiers
 extension MacAppTests {
     @Suite("Saved PDF highlights", .serialized) @MainActor
     struct HighlightsTests {
-        private func fixture() throws -> (GlassineDocument, URL) {
+        private func fixture(_ pages: [String] = [
+            "First passage to remember.\nSecond line with a separate thought.",
+            "Another page of useful material.\nFinal passage to remember."
+        ]) throws -> (GlassineDocument, URL) {
             _ = NSApplication.shared
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glassine-highlights-\(UUID())")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -18,8 +21,7 @@ extension MacAppTests {
             var box = CGRect(x: 0, y: 0, width: 612, height: 792)
             let consumer = try #require(CGDataConsumer(data: data))
             let context = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
-            for text in ["First passage to remember.\nSecond line with a separate thought.",
-                         "Another page of useful material.\nFinal passage to remember."] {
+            for text in pages {
                 context.beginPDFPage(nil)
                 let string = NSAttributedString(string: text, attributes: [
                     .font: CTFontCreateWithName("Helvetica" as CFString, 16, nil)
@@ -39,6 +41,17 @@ extension MacAppTests {
             doc.undoManager?.beginUndoGrouping()
             action()
             doc.undoManager?.endUndoGrouping()
+        }
+
+        @Test("A highlight's text has letters where the file has a ligature character")
+        func ligatures() throws {
+            let (doc, folder) = try fixture(["An o\u{FB03}cial o\u{FB00}er."])
+            defer { doc.close(); try? FileManager.default.removeItem(at: folder) }
+            let selection = try #require(doc.pdf?.selectionForEntireDocument)
+            #expect(selection.string?.contains("\u{FB03}") == true, "The fixture must hold the character itself")
+            edit(doc) { doc.addHighlight(selection: selection, color: .yellow) }
+            #expect(doc.savedHighlights.first?.text == "An official offer.")
+            #expect(doc.savedHighlights.first?.excerpt.text == "An official offer.")
         }
 
         @Test("Multi-line and multi-page highlights persist as standard quads, with undo and redo")

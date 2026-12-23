@@ -37,7 +37,7 @@ struct SavedHighlight {
         self.annotation = annotation
         let selections = Self.rects(for: annotation).compactMap { page.selection(for: $0) }
         let extracted = selections.compactMap(\.string).joined(separator: " ")
-        text = extracted.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        text = JoinedLetters.apart(extracted.split(whereSeparator: { $0.isWhitespace }).joined(separator: " "))
         readingOrder = selections.compactMap { selection -> Int? in
             guard selection.numberOfTextRanges(on: page) > 0 else { return nil }
             let range = selection.range(at: 0, on: page)

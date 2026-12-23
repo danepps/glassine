@@ -13,7 +13,8 @@ import PDFKit
 /// So the lines are put back together: the ones that belong to the same
 /// paragraph are joined with a single space, a line-end hyphen is dropped when
 /// it was a syllable break and kept when it belongs to the word ("well-known"),
-/// and a real paragraph break stays a break.
+/// and a real paragraph break stays a break. A ligature that the file records as
+/// one character comes out as its letters (`JoinedLetters`).
 ///
 /// Where a paragraph ends is a question the text alone cannot answer -- a
 /// sentence ends mid-paragraph on nearly every page -- so the decision is made
@@ -90,7 +91,7 @@ public enum CopyCleanup {
         for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             // A page image is neither text nor a blank line.
             if PageTextMap.isGraphicOnly(String(rawLine)) { continue }
-            let line = collapsingSpaces(withoutGraphics(String(rawLine)))
+            let line = collapsingSpaces(JoinedLetters.apart(withoutGraphics(String(rawLine))))
             if line.isEmpty {
                 if started { pendingBreak = true }
                 continue
@@ -155,7 +156,7 @@ public enum CopyCleanup {
             // page. It is skipped rather than treated as a blank line, which
             // would break a paragraph running across the page turn.
             if PageTextMap.isGraphicOnly(line.text) { continue }
-            let text = collapsingSpaces(withoutGraphics(line.text))
+            let text = collapsingSpaces(JoinedLetters.apart(withoutGraphics(line.text)))
             guard !text.isEmpty else {
                 // Not dropped so much as remembered: a blank line is a paragraph
                 // break, and it is the only one the text can state outright.
