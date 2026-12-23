@@ -3,59 +3,11 @@ import GlassineCore
 import PDFKit
 import UIKit
 
-/// PDFKit's document delegate: what class its pages are, and where its find
-/// callbacks go. On the Mac this is `GlassineDocument` itself; iOS has no
-/// NSDocument, so it is its own small object.
-///
-/// `@unchecked Sendable` because PDFKit calls `didMatchString` from its own find
-/// thread. The one mutable field is written once, on the main thread, before any
-/// find can start, and every call hops to the main actor before touching it --
-/// the same treatment the Mac gives these two callbacks.
-final class PDFDocumentBridge: NSObject, PDFDocumentDelegate, @unchecked Sendable {
-
-    nonisolated(unsafe) weak var findSink: (any FindSink)?
-
+/// PDFKit's document delegate: what class its pages are. On the Mac this is
+/// `GlassineDocument` itself; iOS has no NSDocument, so it is its own small
+/// object.
+final class PDFDocumentBridge: NSObject, PDFDocumentDelegate {
     func classForPage() -> AnyClass { ReaderPage.self }
-
-    func didMatchString(_ instance: PDFSelection) {
-        // A PDFSelection is not Sendable and this may be PDFKit's find thread,
-        // so it crosses in a box and is only ever read again on the main actor.
-        let selection = UncheckedBox(instance)
-        forward { sink in sink.findDidMatch(selection.value) }
-    }
-
-    func documentDidEndDocumentFind(_ notification: Notification) {
-        // Pass the document on where PDFKit named it: a document that has since
-        // been replaced can still report the end of the search it was cancelled
-        // out of, and only `findDidEnd(in:)` can tell those apart.
-        let document = UncheckedBox(notification.object as? PDFDocument)
-        forward { sink in
-            if let document = document.value {
-                sink.findDidEnd(in: document)
-            } else {
-                sink.findDidEnd()
-            }
-        }
-    }
-
-    private func forward(_ body: @escaping @MainActor (any FindSink) -> Void) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                if let findSink { body(findSink) }
-            }
-        } else {
-            DispatchQueue.main.async { [self] in
-                MainActor.assumeIsolated {
-                    if let findSink { body(findSink) }
-                }
-            }
-        }
-    }
-
-    private struct UncheckedBox<T>: @unchecked Sendable {
-        let value: T
-        init(_ value: T) { self.value = value }
-    }
 }
 
 /// One open document, for one scene: the URL and its security scope, the
@@ -141,7 +93,7 @@ final class DocumentSession {
     @ObservationIgnored private let renderKey = UUID().uuidString
     /// Set when the render on screen came off a print renderer, which leaves a
     /// clipped ghost copy of every carried-over heading below the printable
-    /// band: invisible on the page, but real to `findString`.
+    /// band: invisible on the page, but real to a search.
     @ObservationIgnored private var ghostBand: (pageHeight: CGFloat, margin: CGFloat)?
     /// Boxed so the registration dies with the session: a deinit cannot read a
     /// non-Sendable token, but it can drop the box that removes it.
@@ -205,9 +157,6 @@ final class DocumentSession {
         // every page that has not been rendered yet.
         accessingScope = url.startAccessingSecurityScopedResource()
         find.delegate = self
-        // Not `find` directly: the session filters the print path's ghost text
-        // out of the match stream before the state machine ever sees it.
-        bridge.findSink = self
     }
 
     deinit {
@@ -398,7 +347,6 @@ final class DocumentSession {
         pendingAnchor = nil
         position = nil
         pdfView = nil
-        bridge.findSink = nil
         scrollObservation = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
@@ -1094,36 +1042,6 @@ final class NotificationToken: @unchecked Sendable {
     deinit { NotificationCenter.default.removeObserver(token) }
 }
 
-// MARK: - FindSink
-
-/// PDFKit's find results, filtered before the state machine sees them.
-///
-/// The only thing filtered is the print path's ghost text: a heading the
-/// keep-with-next hack carries onto the next page leaves a *clipped* copy in the
-/// bottom margin of the page it left, invisible in the render but real to
-/// `findString` and to `beginFindString`. Without this the counter over-reports
-/// and stepping lands on a page that shows nothing.
-extension DocumentSession: FindSink {
-
-    func findDidMatch(_ selection: PDFSelection) {
-        guard !isGhost(selection) else { return }
-        find.findDidMatch(selection)
-    }
-
-    func findDidEnd() { find.findDidEnd() }
-
-    func findDidEnd(in document: PDFDocument) { find.findDidEnd(in: document) }
-
-    /// True for a selection lying wholly below the printable band. PDF y grows
-    /// upwards, so the band's foot is at `margin` and real text never has its
-    /// top edge below that.
-    private func isGhost(_ selection: PDFSelection) -> Bool {
-        guard let band = ghostBand, band.margin > 0,
-              let page = selection.pages.first else { return false }
-        return selection.bounds(for: page).maxY <= band.margin + 0.5
-    }
-}
-
 /// `NSFilePresenter` for the open file, whichever kind it is.
 ///
 /// For both kinds it follows the file: iOS has no NSDocument, so without a
@@ -1173,6 +1091,24 @@ final class DocumentFilePresenter: NSObject, NSFilePresenter, @unchecked Sendabl
 // MARK: - FindControllerDelegate
 
 extension DocumentSession: FindControllerDelegate {
+
+    /// The one thing left out of the results is the print path's ghost text: a
+    /// heading the keep-with-next hack carries onto the next page leaves a
+    /// *clipped* copy in the bottom margin of the page it left, invisible in the
+    /// render but part of `page.string`. Without this the counter over-reports
+    /// and stepping lands on a page that shows nothing.
+    func findController(_ controller: FindController, accepts selection: PDFSelection) -> Bool {
+        !isGhost(selection)
+    }
+
+    /// True for a selection lying wholly below the printable band. PDF y grows
+    /// upwards, so the band's foot is at `margin` and real text never has its
+    /// top edge below that.
+    private func isGhost(_ selection: PDFSelection) -> Bool {
+        guard let band = ghostBand, band.margin > 0,
+              let page = selection.pages.first else { return false }
+        return selection.bounds(for: page).maxY <= band.margin + 0.5
+    }
 
     func findControllerDidClear(_ controller: FindController) {
         pdfView?.highlightedSelections = nil

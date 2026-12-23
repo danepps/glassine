@@ -274,7 +274,8 @@ Core/                         GlassineCore: the logic both apps share, with its 
   AnnotationAuthor.swift      the author name written, or not, on new highlights
   FileWatcher.swift           vnode watcher behind Markdown auto-refresh
   ReaderPage.swift            PDFPage subclass that draws dark-mode find highlights
-  FindController.swift        the find state machine; FindHighlighter.swift its boxes
+  FindController.swift        incremental find; FindHighlighter.swift its boxes
+  PageTextSearch.swift        searches one page's text, ligatures taken apart
   OutlineSync.swift           which chapter the reader is in; HeadingLocator.swift the iOS outline
   ReadingPosition.swift, ReadingAnchor.swift, ReadingProgress.swift   where the reader is
   MarkdownDocumentModel.swift, MarkdownReloader.swift, RenderQueue.swift   the Markdown pipeline

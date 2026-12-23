@@ -362,8 +362,6 @@ extension MacAppTests {
                 #expect(!enabled(next) && !enabled(previous) && !enabled(useSelection))
 
                 let pdf = try #require(document.pdf)
-                // Not `findString`: the document reports its matches to the find
-                // controller as if the reader had searched.
                 let page = try #require(pdf.page(at: 0))
                 let selection = try #require(page.selection(for: CGRect(x: 60, y: 690, width: 400, height: 30)))
                 try #require(selection.string?.contains("sentence") == true)

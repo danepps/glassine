@@ -156,7 +156,6 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         findController.document = document.pdf
         findController.delegate = self
-        document.findSink = findController
         reader.onInversionChanged = { [weak self] inverted in
             self?.applyInversion(inverted)
         }
