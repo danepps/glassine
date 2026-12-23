@@ -7,7 +7,7 @@ import Testing
 
 /// The measure-then-snap arithmetic behind the iOS outline. The prediction half
 /// is pure; the snapping half runs against a real, text-bearing PDF, because the
-/// whole point of it is that `findString` knows better than the model does.
+/// whole point of it is that a search knows better than the model does.
 @Suite("HeadingLocator")
 struct HeadingLocatorTests {
 
@@ -158,7 +158,15 @@ struct HeadingLocatorTests {
         HeadingLocator.Geometry(pageHeight: 792, margin: 40, scale: 1)
     }
 
-    @Test("findString resolves a heading the linear model only approximates")
+    @Test("A title is found where the page has a ligature for its letters")
+    func ligatureInHeading() {
+        let document = makeTextPDF(pages: ["Something else", "O\u{FB03}ce rules"])
+        #expect(document.page(at: 1)?.string?.contains("\u{FB03}") == true)
+        #expect(HeadingLocator.candidates(for: "Office rules", in: document).map(\.page) == [1])
+        #expect(HeadingLocator.candidates(for: "office rules", in: document).isEmpty)
+    }
+
+    @Test("Searching the pages resolves a heading the linear model only approximates")
     func locatesHeadingsInARealPDF() {
         let document = makeTextPDF(pages: ["Alpha Heading\n\nfirst page body text",
                                            "Beta Heading\n\nsecond page body text",

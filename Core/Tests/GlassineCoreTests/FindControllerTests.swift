@@ -13,7 +13,13 @@ final class FakeFindDelegate: FindControllerDelegate {
     var stepStates: [Bool] = []
     var counts: [String] = []
 
+    var accepts: (PDFSelection) -> Bool = { _ in true }
+
     func findControllerDidClear(_ controller: FindController) { clears += 1 }
+
+    func findController(_ controller: FindController, accepts selection: PDFSelection) -> Bool {
+        accepts(selection)
+    }
 
     func findController(_ controller: FindController,
                         didUpdate matches: [PDFSelection],
@@ -34,83 +40,6 @@ final class FakeFindDelegate: FindControllerDelegate {
 
     func findControllerCountDidChange(_ controller: FindController) {
         counts.append(controller.countText)
-    }
-}
-
-/// The `PDFDocumentDelegate` half of `GlassineDocument`, so a real PDFKit search
-/// reaches the controller the way it does in the app. `sink` can be detached to
-/// simulate PDFKit never reporting the end of a cancelled search.
-final class FindForwarder: NSObject, PDFDocumentDelegate {
-    @MainActor var sink: FindSink?
-
-    func didMatchString(_ instance: PDFSelection) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { sink?.findDidMatch(instance) }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.sink?.findDidMatch(instance) }
-            }
-        }
-    }
-
-    func documentDidEndDocumentFind(_ notification: Notification) {
-        let source = notification.object as? PDFDocument
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { deliver(source) }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.deliver(source) }
-            }
-        }
-    }
-
-    @MainActor
-    private func deliver(_ source: PDFDocument?) {
-        guard let sink else { return }
-        if let source { sink.findDidEnd(in: source) } else { sink.findDidEnd() }
-    }
-}
-
-/// A `PDFDocument` whose asynchronous find is recorded instead of run, so the
-/// cancellation state machine can be driven one callback at a time. Its pages
-/// are real, so the selections handed to `findDidMatch` are real too.
-final class ProbeDocument: PDFDocument {
-    var started: [String] = []
-    var cancelCount = 0
-    var onCancel: (() -> Void)?
-    var cancellationEndsFinding = true
-    /// Searches begun from inside `cancelFindString`. Real PDFKit accepts such
-    /// a search and never runs it, leaving `isFinding` true; they are kept out
-    /// of `started` so a test that expects a query to have started fails.
-    var droppedBegins: [String] = []
-    private var finding = false
-    private var insideCancel = false
-
-    override var isFinding: Bool { finding }
-
-    override func beginFindString(_ string: String, withOptions options: NSString.CompareOptions) {
-        finding = true
-        guard !insideCancel else {
-            droppedBegins.append(string)
-            return
-        }
-        started.append(string)
-    }
-
-    override func cancelFindString() {
-        cancelCount += 1
-        if cancellationEndsFinding { finding = false }
-        insideCancel = true
-        onCancel?()
-        insideCancel = false
-    }
-
-    /// A selection that really belongs to this document, for the identity checks.
-    func firstMatch(_ text: String) -> PDFSelection {
-        guard let selection = findString(text, withOptions: [.caseInsensitive]).first else {
-            fatalError("the probe document does not contain \(text)")
-        }
-        return selection
     }
 }
 
@@ -141,14 +70,30 @@ final class ManualClock {
     }
 }
 
-func makeProbeDocument() -> ProbeDocument {
-    let data = makeTextPDFData(pages: (0..<3).map {
-        "alpha beta gamma delta omega page \($0)"
-    })
-    guard let document = ProbeDocument(data: data) else {
-        fatalError("could not read back the probe PDF")
+/// The run loop's turns, taken by hand: one page of a search each.
+@MainActor
+final class ManualTurns {
+    private var waiting: [@MainActor () -> Void] = []
+    /// The controller holds its document weakly; whoever shows it owns it.
+    let document: PDFDocument
+
+    init(showing document: PDFDocument) { self.document = document }
+
+    func next(_ work: @escaping @MainActor @Sendable () -> Void) { waiting.append(work) }
+
+    /// Runs what was waiting when the turn began. False when nothing was.
+    @discardableResult
+    func take(_ count: Int = 1) -> Bool {
+        var ran = false
+        for _ in 0..<count {
+            let due = waiting
+            waiting.removeAll()
+            for work in due { work(); ran = true }
+        }
+        return ran
     }
-    return document
+
+    func takeAll() { while take() {} }
 }
 
 @MainActor
@@ -163,6 +108,15 @@ struct FindControllerTests {
         })
     }
 
+    private func makeHarness(_ document: PDFDocument)
+        -> (FindController, FakeFindDelegate, ManualClock, ManualTurns) {
+        let clock = ManualClock(), turns = ManualTurns(showing: document)
+        let controller = FindController(document: document, schedule: clock.schedule, nextTurn: turns.next)
+        let delegate = FakeFindDelegate()
+        controller.delegate = delegate
+        return (controller, delegate, clock, turns)
+    }
+
     private func settle(_ controller: FindController, timeout: TimeInterval = 60) async {
         let deadline = Date().addingTimeInterval(timeout)
         while controller.findInProgress && Date() < deadline {
@@ -175,12 +129,9 @@ struct FindControllerTests {
     @Test("A query reports its matches and then ends")
     func findReportsMatchesThenEnd() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("alpha")
         #expect(controller.lastQuery == "alpha")
@@ -203,11 +154,8 @@ struct FindControllerTests {
         let document = makeTextPDF(pages: [
             "Café cafe CAFÉ résumé resume naïve",
         ])
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         controller.delegate = FakeFindDelegate()
-        forwarder.sink = controller
 
         controller.startFind("cafe")
         await settle(controller)
@@ -225,12 +173,9 @@ struct FindControllerTests {
     @Test("The field's action with an unchanged query does not restart the search")
     func unchangedQueryIsANoOp() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         #expect(controller.search("alpha"))
         await settle(controller)
@@ -256,12 +201,9 @@ struct FindControllerTests {
     @Test("A query with no matches says so; an empty query says nothing")
     func noMatches() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("zzzznothing")
         await settle(controller)
@@ -278,12 +220,9 @@ struct FindControllerTests {
     @Test("Stepping wraps in both directions")
     func steppingWraps() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("alpha")
         await settle(controller)
@@ -305,12 +244,9 @@ struct FindControllerTests {
     @Test("Stepping a query that already found nothing reports failure")
     func steppingWithNothingToStepTo() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("zzzznothing")
         await settle(controller)
@@ -322,102 +258,12 @@ struct FindControllerTests {
         #expect(controller.matches.count == 1)
     }
 
-    @Test("Replacing a running query drops the old search's stragglers")
-    func stragglersAreDropped() async {
-        let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        // Detached: PDFKit's own callbacks for the first search go nowhere, so
-        // the state machine is driven by hand. The selections are taken before
-        // the asynchronous find starts, and really belong to this document, so
-        // the identity check in findDidMatch passes them.
-        forwarder.sink = nil
-        let hit = document.findString("alpha", withOptions: [.caseInsensitive])[0]
-        let laterHit = document.findString("alpha", withOptions: [.caseInsensitive])[1]
-
-        document.beginFindString("alpha", withOptions: [.caseInsensitive])
-        #expect(document.isFinding)
-
-        controller.startFind("omega")
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "omega")
-        #expect(controller.lastQuery == "omega")
-
-        // A late hit from the cancelled search must not join the new results.
-        controller.findDidMatch(hit)
-        #expect(controller.matches.isEmpty)
-        #expect(controller.countText == "")
-
-        // The cancelled search's end starts the replacement, and hits are taken
-        // again from that moment on.
-        controller.findDidEnd()
-        #expect(controller.isAwaitingCancelledFindEnd == false)
-        #expect(controller.pendingQuery == nil)
-        #expect(controller.findInProgress)
-        controller.findDidMatch(laterHit)
-        #expect(controller.matches.count == 1)
-        #expect(controller.countText == "1 found…")
-        #expect(delegate.shown == [0])
-
-        document.cancelFindString()
-    }
-
-    @Test("The 0.5 s fallback starts the replacement when no end callback arrives")
-    func fallbackTimerFires() {
-        let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        forwarder.sink = nil     // PDFKit's end callback never reaches us
-
-        document.beginFindString("alpha", withOptions: [.caseInsensitive])
-        controller.startFind("omega")
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "omega")
-
-        // Still waiting right up to the fallback.
-        clock.advance(milliseconds: 499)
-        #expect(controller.isAwaitingCancelledFindEnd)
-
-        clock.advance(milliseconds: 1)
-        #expect(controller.isAwaitingCancelledFindEnd == false)
-        #expect(controller.pendingQuery == nil)
-        document.cancelFindString()
-    }
-
-    /// The timer the app uses, which the manual clock stands in for elsewhere.
-    /// A busy machine can make it late but never early, so only the lower
-    /// bound is checked; the upper one is a limit on a test that has failed.
-    @Test("The real fallback timer fires, and not before its 0.5 s")
-    func realFallbackTimerFires() async {
-        let document = makeProbeDocument()
-        let controller = FindController(document: document)
-        controller.startFind("alpha")
-        let armed = ContinuousClock.now
-        controller.startFind("beta")
-        while controller.isAwaitingCancelledFindEnd, ContinuousClock.now - armed < .seconds(60) {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        #expect(ContinuousClock.now - armed >= .milliseconds(500))
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(document.started == ["alpha", "beta"])
-    }
-
     @Test("A document swap clears the matches but keeps the query")
     func resetKeepsTheQuery() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("alpha")
         await settle(controller)
@@ -436,12 +282,9 @@ struct FindControllerTests {
     @Test("A re-run after a swap lights the matches up without scrolling")
     func suppressedFirstScroll() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("alpha", suppressFirstScroll: true)
         await settle(controller)
@@ -452,476 +295,195 @@ struct FindControllerTests {
 
     @Test("The running total is batched, and the final count is exact")
     func runningTotalIsBatched() {
-        let document = makeProbeDocument()
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        let hit = document.firstMatch("alpha")
-
+        let (controller, delegate, clock, turns) = makeHarness(makeDocument())
         controller.startFind("alpha")
         #expect(delegate.counts == [""])
-        // A burst of hits inside one batch window reports the first at once and
-        // nothing more until the batch runs.
-        for _ in 0..<5_000 { controller.findDidMatch(hit) }
+        // The first hit is reported at once and the rest wait for the batch.
+        turns.take(2)
+        #expect(controller.matches.count == 8)
         #expect(delegate.counts == ["", "1 found…"])
+        #expect(delegate.updates.count == 1)
 
-        clock.advance(milliseconds: 300)
-        #expect(controller.countText == "5000 found…")
-        #expect(delegate.counts.count == 3)
+        clock.advance(milliseconds: 149)
+        #expect(delegate.counts.count == 2)
+        clock.advance(milliseconds: 1)
+        #expect(controller.countText == "8 found…")
+        #expect(delegate.updates.count == 2)
 
         // The end sets the exact total even though no batch has run since.
-        controller.findDidMatch(hit)
-        controller.findDidEnd()
-        #expect(controller.countText == "1 of 5001")
+        turns.takeAll()
+        #expect(controller.countText == "1 of 24")
         // Stepping after the search has finished still reads exactly.
         controller.showMatch(4)
-        #expect(controller.countText == "5 of 5001")
-        // The batch armed by the last hit lands after the end and changes nothing.
+        #expect(controller.countText == "5 of 24")
+        // The batch armed by a later hit lands after the end and changes nothing.
         let settled = delegate.counts.count
         clock.advance(milliseconds: 300)
         #expect(delegate.counts.count == settled)
-        #expect(controller.countText == "5 of 5001")
+        #expect(controller.countText == "5 of 24")
     }
 
-    // MARK: Cancellation, replaced documents and stale timers (BUG-002)
+    // MARK: One page a turn, and searches replaced while they run
 
-    @Test("A cancellation end starts the replacement once without reporting no matches",
-          arguments: [false, true])
-    func replacementStartsAtCancellationEnd(synchronous: Bool) {
-        let document = makeProbeDocument()
-        let staleHit = document.firstMatch("alpha")
-        let newHit = document.firstMatch("beta")
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        document.onCancel = { [weak controller] in
-            MainActor.assumeIsolated {
-                guard let controller else { return }
-                #expect(controller.isAwaitingCancelledFindEnd)
-                #expect(controller.pendingQuery == "beta")
-                controller.findDidMatch(staleHit)
-                #expect(controller.matches.isEmpty)
-                if synchronous {
-                    controller.findDidEnd(in: document)
-                    // Nothing starts inside the cancel: PDFKit would drop it.
-                    #expect(document.started == ["alpha"])
-                    #expect(controller.isAwaitingCancelledFindEnd)
-                }
-            }
-        }
-        defer { document.onCancel = nil }
-
-        controller.search("alpha")
-        controller.search("beta")
-        #expect(document.droppedBegins.isEmpty)
-        if synchronous {
-            // The replacement began as soon as the cancel returned.
-            controller.findDidMatch(newHit)
-        } else {
-            #expect(document.started == ["alpha"])
-            #expect(controller.isAwaitingCancelledFindEnd)
+    @Test("A search takes one page each turn and finds the pages in order")
+    func onePagePerTurn() {
+        let document = makeDocument()
+        let (controller, delegate, _, turns) = makeHarness(document)
+        controller.startFind("alpha")
+        // Nothing is searched inside the call.
+        #expect(controller.matches.isEmpty)
+        for page in 1...6 {
+            turns.take()
+            #expect(controller.matches.count == page * 4)
             #expect(controller.findInProgress)
-            #expect(controller.countText == "")
-            controller.findDidMatch(staleHit)
-            #expect(controller.matches.isEmpty)
-            controller.findDidEnd(in: document)
-            controller.findDidMatch(newHit)
         }
-        #expect(document.started == ["alpha", "beta"])
-        #expect(document.cancelCount == 1)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == nil)
-        #expect(controller.lastQuery == "beta")
-        #expect(controller.findInProgress)
-        #expect(controller.matches.count == 1)
-        #expect(controller.countText == "1 found…")
-        #expect(!delegate.counts.contains("No matches"))
-        #expect(delegate.updates.allSatisfy { $0.inProgress })
+        turns.take()
+        #expect(!controller.findInProgress)
+        #expect(!turns.take())
+        #expect(controller.matches.map { document.index(for: $0.pages[0]) }
+            == (0..<6).flatMap { [Int](repeating: $0, count: 4) })
+        #expect(delegate.shown == [0])
+    }
 
-        // Past the fallback deadline, the replacement is still the same search
-        // with the same result, rather than a second begin or a renewed wait.
-        clock.advance(milliseconds: 800)
-        #expect(document.started == ["alpha", "beta"])
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == nil)
-        #expect(controller.findInProgress)
-        #expect(controller.matches.count == 1)
-        #expect(controller.countText == "1 found…")
+    @Test("A query replaced while it runs delivers nothing more")
+    func replacedSearchIsSilent() {
+        let document = makeDocument()
+        let (controller, delegate, clock, turns) = makeHarness(document)
+        controller.search("alpha")
+        turns.take(2)
+        #expect(controller.matches.count == 8)
+
+        controller.search("omega")
+        #expect(controller.matches.isEmpty)
+        #expect(controller.countText == "")
+        // The batch "alpha" armed lands before "omega" has a hit.
+        clock.advance(milliseconds: 150)
+        #expect(controller.countText == "")
+        turns.takeAll()
+        #expect(controller.matches.map(\.string) == ["omega"])
+        #expect(controller.countText == "1 of 1")
+        #expect(delegate.shown == [0, 0])
         #expect(!delegate.counts.contains("No matches"))
     }
 
-    /// The only test here that lets PDFKit run the replacement itself. The
-    /// probe document cannot stand in for it: a search begun from inside
-    /// `cancelFindString()` is accepted by PDFKit and then never runs, which a
-    /// fake that merely records the call does not show.
-    @Test("A real PDFKit search replaced while it is running still finishes with its matches")
+    @Test("On the real run loop, a query replaced while it runs still finishes")
     func realReplacementFinishes() async {
         let document = makeTextPDF(pages: (0..<120).map { page in
             "alpha beta alpha gamma page \(page) omega"
         })
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
-
         controller.startFind("alph")
-        #expect(document.isFinding)
-        // No run-loop turn in between, so PDFKit is still searching for the
-        // first query when the second arrives: the path a typed query takes.
+        while controller.matches.isEmpty, controller.findInProgress {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
         controller.startFind("omega")
         await settle(controller)
-
-        #expect(controller.findInProgress == false)
-        #expect(document.isFinding == false)
-        #expect(controller.lastQuery == "omega")
         #expect(controller.matches.count == 120)
+        #expect(controller.matches.allSatisfy { $0.string == "omega" })
         #expect(controller.countText == "1 of 120")
-        if document.isFinding { document.cancelFindString() }
     }
 
-    @Test("A missing cancellation end starts the replacement once at the fallback")
-    func replacementStartsWithoutCancellationEnd() {
-        let document = makeProbeDocument()
-        let staleHit = document.firstMatch("alpha")
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
-        controller.search("alpha")
-        controller.search("beta")
-        controller.findDidMatch(staleHit)
-        #expect(controller.matches.isEmpty)
-        #expect(controller.countText == "")
-        clock.advance(milliseconds: 499)
-        #expect(document.started == ["alpha"])
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "beta")
-
-        clock.advance(milliseconds: 1)
-        #expect(document.started == ["alpha", "beta"])
-        #expect(document.cancelCount == 1)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == nil)
-        #expect(controller.findInProgress)
-        #expect(controller.countText == "")
-        #expect(!delegate.counts.contains("No matches"))
-        #expect(delegate.updates.isEmpty)
+    @Test("Of several quick edits only the last is searched for")
+    func quickEdits() {
+        let (controller, delegate, _, turns) = makeHarness(makeDocument())
+        for query in ["alpha", "o", "om", "omega"] { controller.search(query) }
+        #expect(controller.lastQuery == "omega")
+        turns.takeAll()
+        #expect(controller.matches.count == 1)
+        #expect(delegate.shown == [0])
+        #expect(delegate.updates.last?.inProgress == false)
     }
 
-    @Test("Three rapid queries preserve only the latest search state",
-          arguments: [false, true])
-    func threeRapidQueries(synchronous: Bool) {
-        let document = makeProbeDocument()
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        if synchronous {
-            document.onCancel = { [weak controller] in
-                MainActor.assumeIsolated { controller?.findDidEnd(in: document) }
-            }
-        }
-        defer { document.onCancel = nil }
-
-        controller.search("alpha")
-        controller.search("beta")
-        controller.search("gamma")
-        if !synchronous {
-            #expect(document.started == ["alpha"])
-            #expect(controller.pendingQuery == "gamma")
-            controller.findDidEnd(in: document)
-        }
-        let expected = synchronous ? ["alpha", "beta", "gamma"] : ["alpha", "gamma"]
-        #expect(document.started == expected)
-        #expect(document.cancelCount == (synchronous ? 2 : 1))
-        #expect(controller.lastQuery == "gamma")
-        #expect(controller.findInProgress)
-        #expect(controller.pendingQuery == nil)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(!delegate.counts.contains("No matches"))
-        #expect(delegate.updates.isEmpty)
-
-        clock.advance(milliseconds: 800)
-        #expect(document.started == expected)
-        #expect(controller.findInProgress)
-        #expect(controller.countText == "")
-        #expect(controller.pendingQuery == nil)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-    }
-
-    @Test("Closing during query replacement drops the pending query and late results")
-    func stopDropsPendingQueryAndLateResults() {
-        let document = makeProbeDocument()
-        let hit = document.firstMatch("alpha")
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
+    @Test("Clearing the field while a search runs ends it")
+    func clearingEndsTheSearch() {
+        let (controller, delegate, clock, turns) = makeHarness(makeDocument())
         controller.startFind("alpha")
-        controller.startFind("beta")
-        #expect(controller.pendingQuery == "beta")
-        let clears = delegate.clears
-        let counts = delegate.counts
-        let steps = delegate.stepStates
-
-        controller.stop()
-        controller.findDidEnd(in: document)
-        controller.findDidEnd()
-        controller.findDidMatch(hit)
-        // An empty selection must not pass the identity check just because
-        // both its page's document and the controller's document are nil.
-        controller.findDidMatch(PDFSelection(document: document))
-
-        #expect(document.started == ["alpha"])
-        #expect(controller.pendingQuery == nil)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(!controller.findInProgress)
-        #expect(controller.document == nil)
-        #expect(controller.delegate == nil)
-        #expect(controller.matches.isEmpty)
-        #expect(controller.countText == "")
-        #expect(delegate.shown.isEmpty && delegate.updates.isEmpty)
-        #expect(delegate.clears == clears)
-        #expect(delegate.counts == counts)
-        #expect(delegate.stepStates == steps)
-    }
-
-    @Test("Closing retires the pending query even if PDFKit never reports its end")
-    func stopRetiresCancellationFallback() {
-        let document = makeProbeDocument()
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        controller.startFind("alpha")
-        controller.startFind("beta")
-        controller.stop()
-
-        clock.advance(milliseconds: 800)
-        #expect(document.started == ["alpha"])
-        #expect(controller.pendingQuery == nil)
-        #expect(!controller.isAwaitingCancelledFindEnd)
-        #expect(!controller.findInProgress)
-    }
-
-    @Test("Closing ignores synchronous cancellation callbacks and queued highlight updates",
-          arguments: [false, true])
-    func stopIgnoresReentrantCancellation(pendingReplacement: Bool) {
-        let document = makeProbeDocument()
-        let hit = document.firstMatch("alpha")
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-        controller.startFind("alpha")
-        controller.findDidMatch(hit)
-        controller.findDidMatch(hit)
-        if pendingReplacement {
-            // PDFKit may still report a cancelled search as running until its
-            // end arrives, so closing must cancel again with beta still queued.
-            document.cancellationEndsFinding = false
-            controller.startFind("beta")
-            #expect(controller.pendingQuery == "beta")
-        }
-        let shown = delegate.shown
+        turns.take()
+        controller.startFind("")
         let updates = delegate.updates.count
-        let counts = delegate.counts
-        let clears = delegate.clears
-        let steps = delegate.stepStates
-        document.onCancel = { [weak controller] in
-            MainActor.assumeIsolated {
-                guard let controller else { return }
-                #expect(controller.document == nil)
-                #expect(controller.pendingQuery == nil)
-                #expect(!controller.isAwaitingCancelledFindEnd)
-                #expect(!controller.findInProgress)
-                controller.findDidEnd()
-                controller.findDidMatch(hit)
-            }
-        }
-        defer { document.onCancel = nil }
-
-        controller.stop()
-        #expect(document.cancelCount == (pendingReplacement ? 2 : 1))
+        #expect(!controller.findInProgress)
+        turns.takeAll()
         clock.advance(milliseconds: 300)
         #expect(controller.matches.isEmpty)
         #expect(controller.countText == "")
-        #expect(delegate.shown == shown)
         #expect(delegate.updates.count == updates)
-        #expect(delegate.counts == counts)
-        #expect(delegate.clears == clears)
-        #expect(delegate.stepStates == steps)
     }
 
-    @Test("Clearing the field during a pending cancellation clears the queue too")
-    func clearingDuringCancellationDropsThePendingQuery() async {
-        let document = makeProbeDocument()
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
+    @Test("Closing while a search runs drops it and tells the view nothing")
+    func stopIsSilent() {
+        let (controller, delegate, clock, turns) = makeHarness(makeDocument())
         controller.startFind("alpha")
-        #expect(document.started == ["alpha"])
-
-        // "beta" cancels "alpha" and queues itself behind its end callback.
-        controller.startFind("beta")
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "beta")
-        #expect(document.cancelCount == 1)
-
-        // The reader clears the field before that end arrives. isFinding is
-        // already false, so the old code fell straight through to beginFind("")
-        // and left "beta" queued.
-        controller.startFind("")
-        #expect(controller.pendingQuery == "")
-        #expect(controller.lastQuery == "")
-        #expect(controller.findInProgress == false)
-
-        controller.findDidEnd(in: document)
-        #expect(controller.isAwaitingCancelledFindEnd == false)
-        #expect(controller.pendingQuery == nil)
-        #expect(controller.findInProgress == false)
-        #expect(controller.matches.isEmpty)
+        turns.take()
+        let before = (delegate.clears, delegate.updates.count, delegate.counts, delegate.stepStates, delegate.shown)
+        controller.stop()
+        turns.takeAll()
+        clock.advance(milliseconds: 300)
+        #expect(controller.document == nil && controller.delegate == nil)
+        #expect(controller.matches.isEmpty && !controller.findInProgress)
         #expect(controller.countText == "")
-        // "beta" never ran.
-        #expect(document.started == ["alpha"])
+        #expect(before == (delegate.clears, delegate.updates.count, delegate.counts, delegate.stepStates, delegate.shown))
     }
 
-    @Test("Repeated edits during a pending cancellation start only the last one")
-    func onlyTheLastEditStarts() async {
-        let document = makeProbeDocument()
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
+    @Test("A document replaced while a search runs gets no matches from the old one")
+    func replacedDocument() {
+        let document = makeDocument()
+        let replacement = makeTextPDF(pages: ["alpha", "beta"])
+        let (controller, delegate, _, turns) = makeHarness(document)
         controller.startFind("alpha")
-        controller.startFind("be")
-        controller.startFind("bet")
-        controller.startFind("beta")
-        #expect(controller.pendingQuery == "beta")
-        // One cancellation, not one per edit: the search was already cancelled.
-        #expect(document.cancelCount == 1)
-
-        controller.findDidEnd(in: document)
-        #expect(document.started == ["alpha", "beta"])
-        #expect(controller.lastQuery == "beta")
-        #expect(controller.findInProgress)
-    }
-
-    @Test("The fallback timer of a cancellation that was reset cannot fire into the next one")
-    func staleFallbackTimerIsRetired() {
-        let document = makeProbeDocument()
-        let replacement = makeProbeDocument()
-        let clock = ManualClock()
-        let controller = FindController(document: document, schedule: clock.schedule)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
-        controller.startFind("alpha")
-        controller.startFind("beta")            // arms fallback #1, due in 0.5 s
-        #expect(controller.isAwaitingCancelledFindEnd)
-
-        // A Markdown reload swaps the document out from under the wait.
+        turns.take(2)
         controller.reset(for: replacement)
-        #expect(controller.isAwaitingCancelledFindEnd == false)
-
-        // 0.4 s in, a fresh search on the replacement is cancelled in its turn,
-        // so the controller is waiting again when fallback #1 comes due.
-        clock.advance(milliseconds: 400)
-        controller.startFind("gamma")
-        controller.startFind("delta")           // arms fallback #2, due at 0.9 s
-        #expect(controller.pendingQuery == "delta")
-
-        // 0.6 s: fallback #1 has come and gone and must have done nothing.
-        clock.advance(milliseconds: 200)
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "delta")
-        #expect(replacement.started == ["gamma"])
-
-        // 1.1 s: fallback #2, the one that belongs to this wait, has run.
-        clock.advance(milliseconds: 500)
-        #expect(controller.isAwaitingCancelledFindEnd == false)
-        #expect(replacement.started == ["gamma", "delta"])
-    }
-
-    @Test("A match from a replaced document is dropped")
-    func staleMatchIsDropped() async {
-        let document = makeProbeDocument()
-        let replacement = makeProbeDocument()
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
-        let staleHit = document.firstMatch("alpha")
-        controller.startFind("alpha")
-        controller.reset(for: replacement)
-        controller.startFind("alpha")
-
-        // The old document's search reports a hit after the swap.
-        controller.findDidMatch(staleHit)
+        turns.takeAll()
         #expect(controller.matches.isEmpty)
-        #expect(delegate.shown.isEmpty)         // nothing asked the view to navigate
+        #expect(!controller.findInProgress)
 
-        // The replacement's own hit is taken.
-        controller.findDidMatch(replacement.firstMatch("alpha"))
+        controller.startFind("alpha", suppressFirstScroll: true)
+        turns.takeAll()
         #expect(controller.matches.count == 1)
-        #expect(delegate.shown == [0])
+        #expect(controller.matches.first?.pages.first?.document === replacement)
+        #expect(delegate.shown == [0])      // only the first document's
     }
 
-    @Test("An end from a replaced document does not finish the new search")
-    func staleEndIsDropped() async {
-        let document = makeProbeDocument()
-        let replacement = makeProbeDocument()
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
+    @Test("The view's owner can refuse a match")
+    func refusedMatches() {
+        let (controller, delegate, _, turns) = makeHarness(makeDocument())
+        delegate.accepts = { $0.pages[0].label != "1" }
         controller.startFind("alpha")
-        controller.reset(for: replacement)
-        controller.startFind("alpha")
-        #expect(controller.findInProgress)
-
-        controller.findDidEnd(in: document)
-        #expect(controller.findInProgress)      // still running against the new one
-        #expect(controller.countText == "")
-
-        controller.findDidEnd(in: replacement)
-        #expect(controller.findInProgress == false)
-        #expect(controller.countText == "No matches")
+        turns.take()
+        #expect(controller.matches.isEmpty && delegate.shown.isEmpty)
+        turns.takeAll()
+        #expect(controller.countText == "1 of 20")
     }
 
-    @Test("A stale end cannot release a pending query either")
-    func staleEndDoesNotReleaseThePendingQuery() async {
-        let document = makeProbeDocument()
-        let other = makeProbeDocument()
-        let controller = FindController(document: document)
-        let delegate = FakeFindDelegate()
-        controller.delegate = delegate
-
-        controller.startFind("alpha")
-        controller.startFind("beta")
-        #expect(controller.isAwaitingCancelledFindEnd)
-
-        controller.findDidEnd(in: other)
-        #expect(controller.isAwaitingCancelledFindEnd)
-        #expect(controller.pendingQuery == "beta")
-        #expect(document.started == ["alpha"])
-
-        controller.findDidEnd(in: document)
-        #expect(document.started == ["alpha", "beta"])
+    @Test("Part of a ligature is found, and the whole ligature is marked")
+    func partOfALigature() throws {
+        // The first line holds U+FB03, U+FB00 and U+FB04; the second, letters.
+        let text = "o\u{FB03}cial di\u{FB00}er wa\u{FB04}e\nofficial differ waffle"
+        let document = makeTextPDF(pages: ["nothing here", text])
+        let page = try #require(document.page(at: 1))
+        try #require(page.string?.contains("o\u{FB03}cial") == true)
+        let (controller, _, _, turns) = makeHarness(document)
+        func first(_ query: String) -> String? {
+            controller.startFind(query)
+            turns.takeAll()
+            #expect(controller.matches.count == 2, "\(query)")
+            return controller.matches.first?.string
+        }
+        #expect(first("ficial") == "\u{FB03}cial")
+        #expect(first("of") == "o\u{FB03}")
+        #expect(first("DIF") == "di\u{FB00}")
+        #expect(first("waff") == "wa\u{FB04}")
+        #expect(first("official") == "o\u{FB03}cial")
+        #expect(first("o\u{FB03}cial") == "o\u{FB03}cial")
     }
 
     @Test("Stepping while the search is still running leaves it alone")
     func steppingDuringASearchDoesNotRestartIt() async {
         let document = makeDocument()
-        let forwarder = FindForwarder()
-        document.delegate = forwarder
         let controller = FindController(document: document)
         let delegate = FakeFindDelegate()
         controller.delegate = delegate
-        forwarder.sink = controller
 
         controller.startFind("alpha")
         let clearsAfterStart = delegate.clears

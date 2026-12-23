@@ -1,24 +1,6 @@
 import Foundation
 import PDFKit
 
-/// Receives find results from the PDFDocument delegate.
-///
-/// PDFKit's end-of-find notification names the document it came from, and a
-/// document that has since been replaced can still report the end of the search
-/// it was cancelled out of. `findDidEnd(in:)` carries that identity; the default
-/// implementation forwards to the identity-free `findDidEnd()`, so a platform
-/// shell that has nothing better to pass keeps working unchanged.
-@MainActor
-public protocol FindSink: AnyObject {
-    func findDidMatch(_ selection: PDFSelection)
-    func findDidEnd()
-    func findDidEnd(in document: PDFDocument)
-}
-
-extension FindSink {
-    public func findDidEnd(in document: PDFDocument) { findDidEnd() }
-}
-
 /// What a `FindController` needs from whatever is showing the document. Every
 /// method is called on the main actor, synchronously, at exactly the point the
 /// window controller used to do the work itself.
@@ -29,6 +11,10 @@ public protocol FindControllerDelegate: AnyObject {
     /// in light mode the current match is PDFKit's own selection, and nothing
     /// else ever clears it.
     func findControllerDidClear(_ controller: FindController)
+
+    /// Whether a match counts. iOS leaves out text its print path left where it
+    /// cannot be seen. Asked once per match, before anything is told of it.
+    func findController(_ controller: FindController, accepts selection: PDFSelection) -> Bool
 
     /// The match set (or the current index) changed: re-apply the highlights.
     func findController(_ controller: FindController,
@@ -48,26 +34,25 @@ public protocol FindControllerDelegate: AnyObject {
     func findControllerCountDidChange(_ controller: FindController)
 }
 
-/// Incremental find over a `PDFDocument`, and the small state machine that makes
-/// replacing a running search safe.
+extension FindControllerDelegate {
+    public func findController(_ controller: FindController,
+                               accepts selection: PDFSelection) -> Bool { true }
+}
+
+/// Incremental find over a `PDFDocument`.
 ///
-/// PDFKit delivers find matches asynchronously and does not tag them with the
-/// query, so a search cancelled mid-flight can still report matches (and its
-/// end) after a replacement has begun. The old search is cancelled,
-/// `isAwaitingCancelledFindEnd` drops its stragglers, and the new query starts
-/// from the old search's end callback -- or from a 0.5 s fallback timer, in case
-/// PDFKit never reports the end of a cancelled search.
+/// The pages are searched here (`PageTextSearch`) and not by PDFKit's
+/// `beginFindString`, which cannot match part of a ligature. The pacing is
+/// PDFKit's own: on the main thread, where PDFKit's objects belong, one page
+/// per turn of the run loop in its default mode. So hits show as they are
+/// found, events are handled between pages, and the search stands still while
+/// the reader is scrolling or has a menu open.
 ///
-/// Three identities keep that machine honest. An edit made *while* a
-/// cancellation is pending replaces the queued query rather than starting a
-/// second one, an empty query included, so clearing the field cannot leave a
-/// search to come back to life when the end finally arrives. The fallback timer
-/// carries a token, so one armed for an earlier cancellation cannot fire into a
-/// later wait. And both callbacks are checked against `document`: a Markdown
-/// reload can replace the PDF mid-search, and the old document's stragglers name
-/// pages the view no longer has.
+/// Every search has a token. Starting, clearing or resetting retires it, and a
+/// turn that comes due with a retired token does nothing: a replaced search
+/// delivers nothing more, and the new one waits for nothing.
 @MainActor
-public final class FindController: FindSink {
+public final class FindController {
 
     public weak var delegate: FindControllerDelegate?
     /// The document being searched. Held weakly: the window controller owns it,
@@ -86,35 +71,19 @@ public final class FindController: FindSink {
     /// as a function of (query, matches, inProgress) alone.
     public private(set) var countText = ""
 
-    /// Set while a cancelled PDFKit search is still winding down: its late
-    /// callbacks are ignored, and `pendingQuery` starts when its end arrives.
-    public private(set) var isAwaitingCancelledFindEnd = false
-    /// The query waiting for the cancelled search to report its end.
-    public private(set) var pendingQuery: String?
     /// Set while re-running a find after the document was swapped underneath us:
     /// the first match must not steal the reading position we just restored.
     private var suppressFirstMatchScroll = false
     private var highlightRefreshPending = false
-    /// Identifies one wait for a cancelled search's end. The 0.5 s fallback
-    /// timer captures it, so a timer armed for an earlier cancellation cannot
-    /// fire into a later one that happens to be waiting when it comes due --
-    /// which would start the replacement half a second early, or after a
-    /// `reset(for:)` had already thrown the pending query away.
-    private var cancellationToken = 0
-    /// True only while `startFind` is inside PDFKit's `cancelFindString`, and
-    /// whether the cancelled search's end was reported during that call.
-    private var isCancellingFind = false
-    private var findEndedDuringCancel = false
+    /// Identifies the search that is running. See the note on the class.
+    private var searchToken = 0
 
-    /// How long to wait for a cancelled search's end callback before starting
-    /// the replacement anyway.
-    private static let cancelledFindFallback: TimeInterval = 0.5
     /// Reassigning the highlight array per match is quadratic on large
     /// documents, so hits after the first are batched onto this, and so is the
     /// running total in `countText`.
     private static let highlightBatchDelay: TimeInterval = 0.15
 
-    /// Runs a closure on the main actor after a delay. The two timers above go
+    /// Runs a closure on the main actor after a delay. The batch timer goes
     /// through it, so a test can move time itself. A test that slept instead
     /// could wake after a timer due later than it: a sleeping task resumes
     /// through Swift's shared pool of threads, which other tests can fill,
@@ -123,15 +92,29 @@ public final class FindController: FindSink {
                                       _ work: @escaping @MainActor @Sendable () -> Void) -> Void
     private let schedule: Scheduler
 
+    /// Runs a closure on a later turn of the main run loop: the next page.
+    typealias NextTurn = @MainActor (_ work: @escaping @MainActor @Sendable () -> Void) -> Void
+    private let nextTurn: NextTurn
+
     public convenience init(document: PDFDocument? = nil) {
-        self.init(document: document) { delay, work in
+        self.init(document: document, schedule: { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { work() }
-        }
+        }, nextTurn: { work in
+            // When the run loop has nothing else to do, after it has drawn, and
+            // in the default mode only: all as PDFKit's search does it. (Run
+            // loop blocks run twice a turn, which doubled an event's wait.)
+            let idle = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, false, .max
+            ) { _, _ in MainActor.assumeIsolated { work() } }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), idle, .defaultMode)
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        })
     }
 
-    init(document: PDFDocument?, schedule: @escaping Scheduler) {
+    init(document: PDFDocument?, schedule: @escaping Scheduler, nextTurn: @escaping NextTurn) {
         self.document = document
         self.schedule = schedule
+        self.nextTurn = nextTurn
     }
 
     // MARK: Starting and stopping
@@ -144,10 +127,7 @@ public final class FindController: FindSink {
     @discardableResult
     public func search(_ query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        // While a cancellation is pending the effective query is the pending
-        // one, not the search being cancelled.
-        let current = isAwaitingCancelledFindEnd ? (pendingQuery ?? lastQuery) : lastQuery
-        guard trimmed != current else { return false }
+        guard trimmed != lastQuery else { return false }
         startFind(trimmed)
         return true
     }
@@ -164,77 +144,43 @@ public final class FindController: FindSink {
         findInProgress = !trimmed.isEmpty
         setCountText("")
 
-        // Already waiting for a cancelled search to report its end: this edit
-        // *replaces* whatever was queued behind it, an empty query included.
-        // Falling through to `beginFind("")` instead would leave the stale
-        // pending query to start when the end finally arrived -- the search the
-        // reader had just cleared coming back to life on its own.
-        if isAwaitingCancelledFindEnd {
-            pendingQuery = trimmed
-            return
-        }
+        // Whatever was running is over, whether or not another search begins.
+        searchToken &+= 1
+        guard findInProgress, let document else { return }
+        searchPage(0, of: document, token: searchToken)
+    }
 
-        if let pdf = document, pdf.isFinding {
-            pendingQuery = trimmed
-            isAwaitingCancelledFindEnd = true
-            // PDFKit can report the cancelled search's end inside
-            // cancelFindString. The wait is set up first, so that end is
-            // recognised as the cancelled search's and not reported as a
-            // search that found nothing. But the pending query must not start
-            // from inside the cancel: PDFKit accepts a search begun there and
-            // then never runs it (measured on macOS 27 with a 1,700-page PDF:
-            // no match, no end, `isFinding` true for good). So an end that
-            // arrives during the cancel is only noted, and the pending query
-            // starts once the cancel has returned.
-            isCancellingFind = true
-            findEndedDuringCancel = false
-            pdf.cancelFindString()
-            isCancellingFind = false
-            if findEndedDuringCancel {
-                findEndedDuringCancel = false
-                isAwaitingCancelledFindEnd = false
-                startPendingFind()
-            } else {
-                armCancellationFallback()
+    /// Search page `index` on the next turn of the run loop, then the one after
+    /// it, until the document ends or the search is retired.
+    private func searchPage(_ index: Int, of document: PDFDocument, token: Int) {
+        nextTurn { [weak self, weak document] in
+            guard let self, let document,
+                  document === self.document, token == self.searchToken else { return }
+            guard index < document.pageCount else {
+                self.findDidEnd()
+                return
             }
-            return
+            autoreleasepool {
+                let hits = document.page(at: index)?
+                    .selections(matching: self.lastQuery, options: Self.searchOptions) ?? []
+                for hit in hits {
+                    self.findDidMatch(hit)
+                    // Showing the first hit runs the platform's own code, which
+                    // may have started another search.
+                    guard token == self.searchToken else { return }
+                }
+            }
+            guard token == self.searchToken else { return }
+            self.searchPage(index + 1, of: document, token: token)
         }
-        beginFind(trimmed)
-    }
-
-    /// Start the pending query anyway if PDFKit never reports the cancelled
-    /// search's end. One timer per cancellation, identified by a token: it
-    /// starts whatever is pending when it fires, and an empty pending query
-    /// starts nothing.
-    private func armCancellationFallback() {
-        cancellationToken &+= 1
-        let token = cancellationToken
-        schedule(Self.cancelledFindFallback) { [weak self] in
-            guard let self, self.isAwaitingCancelledFindEnd,
-                  self.cancellationToken == token else { return }
-            self.isAwaitingCancelledFindEnd = false
-            self.startPendingFind()
-        }
-    }
-
-    private func beginFind(_ trimmed: String) {
-        findInProgress = !trimmed.isEmpty
-        guard !trimmed.isEmpty, let pdf = document else { return }
-        pdf.beginFindString(trimmed, withOptions: Self.searchOptions)
     }
 
     /// Case- and accent-blind, so "cafe" finds "Café" and "Cafe" alike, and
     /// "café" finds the plain spelling too.
-    static let searchOptions: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-
-    private func startPendingFind() {
-        guard let query = pendingQuery else { return }
-        pendingQuery = nil
-        beginFind(query)
-    }
+    nonisolated static let searchOptions: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
 
     /// Retire all search work when the reader closes. Detach the view before
-    /// resetting so neither the reset nor late PDFKit callbacks update it.
+    /// resetting so the reset does not update it.
     public func stop() {
         delegate = nil
         reset(for: nil)
@@ -245,34 +191,20 @@ public final class FindController: FindSink {
     /// goes with it -- but `lastQuery` stays, because the search is re-run
     /// against the replacement once it is installed.
     public func reset(for replacement: PDFDocument?) {
-        let old = document
-        document = nil
+        searchToken &+= 1
+        document = replacement
         matches.removeAll()
         matchIndex = 0
         findInProgress = false
-        isAwaitingCancelledFindEnd = false
-        pendingQuery = nil
-        // Any fallback timer still in the air belongs to a wait this reset has
-        // just ended; retire its token so it cannot fire into the next one.
-        cancellationToken &+= 1
-        // PDFKit can report the cancelled search's end inside cancelFindString.
-        // Detach the document and retire pending work before making that call.
-        if let old, old !== replacement, old.isFinding { old.cancelFindString() }
-        document = replacement
         delegate?.findControllerDidClear(self)
         delegate?.findController(self, canStep: false)
         setCountText("")
     }
 
-    // MARK: FindSink
+    // MARK: Results
 
-    public func findDidMatch(_ selection: PDFSelection) {
-        guard let document, !isAwaitingCancelledFindEnd else { return }
-        // A match found in a document that has since been replaced -- a Markdown
-        // reload landing mid-search. Its pages are not in the document on
-        // screen, so navigating to it would ask PDFView to show a page it does
-        // not have.
-        guard selection.pages.first?.document === document else { return }
+    private func findDidMatch(_ selection: PDFSelection) {
+        guard delegate?.findController(self, accepts: selection) ?? true else { return }
         matches.append(selection)
         // Show the first hit immediately; the rest arrive asynchronously and
         // appear within ~150 ms of being found rather than only at the end.
@@ -297,27 +229,7 @@ public final class FindController: FindSink {
         }
     }
 
-    /// The identified form. An end reported by anything but the document we are
-    /// searching is a straggler from a replaced document and is dropped outright:
-    /// it must neither finish the new search nor release the pending query.
-    public func findDidEnd(in document: PDFDocument) {
-        guard document === self.document else { return }
-        findDidEnd()
-    }
-
-    public func findDidEnd() {
-        guard document != nil else { return }
-        if isAwaitingCancelledFindEnd {
-            // Still inside cancelFindString: `startFind` starts the pending
-            // query itself once that call has returned.
-            if isCancellingFind {
-                findEndedDuringCancel = true
-                return
-            }
-            isAwaitingCancelledFindEnd = false
-            startPendingFind()
-            return
-        }
+    private func findDidEnd() {
         findInProgress = false
         notifyMatchesChanged()
         updateSearchCount()

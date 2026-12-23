@@ -34,15 +34,15 @@ public struct MeasuredHeading: Sendable, Equatable {
 /// page 8 of an eight-page memo.
 ///
 /// So: **measure, then snap.** The measurement gives order and a starting page;
-/// `PDFDocument.findString` gives the exact position of the title; the hit
+/// searching the pages gives the exact position of the title; the hit
 /// nearest the prediction wins among duplicates, and the prediction alone is the
 /// fallback when the title cannot be found (a heading that wraps in print).
 ///
 /// Two rules, both from Spike B and both load-bearing:
 /// - **Ignore hits outside the printable band.** The print path leaves a
 ///   *clipped ghost copy* of every carried-over heading in the bottom margin of
-///   the page it left: invisible in the render, present in `page.string` and in
-///   `findString`, sitting exactly on the band's lower edge.
+///   the page it left: invisible in the render, present in `page.string` and so
+///   in a search, sitting exactly on the band's lower edge.
 /// - **Clamp a negative measured top to 0**, which `MeasuredHeading` does.
 public enum HeadingLocator {
 
@@ -131,20 +131,20 @@ public enum HeadingLocator {
         return best
     }
 
-    /// Every place in `document` whose text is `title`, as `findString` reports
-    /// them. Out-of-band ghosts are left in: `snap` is what discards them, and a
+    /// Every place in `document` whose text is `title`, letter case and
+    /// accents included. Out-of-band ghosts are left in: `snap` is what discards them, and a
     /// test wants to see that they were there.
     public static func candidates(for title: String, in document: PDFDocument) -> [Place] {
         let needle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
-        return document.findString(needle, withOptions: []).compactMap { selection in
-            guard let page = selection.pages.first else { return nil }
-            let index = document.index(for: page)
-            guard index != NSNotFound else { return nil }
-            let bounds = selection.bounds(for: page)
-            // PDF y grows upwards, so the top edge of the text is maxY.
-            let yFromTop = page.bounds(for: .mediaBox).maxY - bounds.maxY
-            return Place(page: index, yFromTop: yFromTop)
+        return (0..<document.pageCount).flatMap { index -> [Place] in
+            guard let page = document.page(at: index) else { return [] }
+            return page.selections(matching: needle, options: []).map { selection in
+                let bounds = selection.bounds(for: page)
+                // PDF y grows upwards, so the top edge of the text is maxY.
+                let yFromTop = page.bounds(for: .mediaBox).maxY - bounds.maxY
+                return Place(page: index, yFromTop: yFromTop)
+            }
         }
     }
 
@@ -168,7 +168,7 @@ public enum HeadingLocator {
         return Place(page: page, yFromTop: geometry.margin + into)
     }
 
-    /// Fill in the headings `findString` could not place, and make the whole
+    /// Fill in the headings `candidates` could not place, and make the whole
     /// sequence monotonic.
     ///
     /// A raw prediction is a bad destination on its own: it runs monotonically
@@ -225,7 +225,7 @@ public enum HeadingLocator {
                                geometry: Geometry) -> [Int: (page: Int, top: CGFloat)] {
         var snapped: [CGFloat?] = []
         var predicted: [CGFloat] = []
-        // `findString` scans the whole document, so repeated titles ("Notes",
+        // `candidates` scans the whole document, so repeated titles ("Notes",
         // "Discussion") are looked up once and shared.
         var hitsByTitle: [String: [Place]] = [:]
         for heading in headings {

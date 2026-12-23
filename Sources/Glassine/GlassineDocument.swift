@@ -41,7 +41,6 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
 
     private(set) var kind: Kind = .pdf
     private(set) var pdf: PDFDocument?
-    weak var findSink: FindSink?
 
     // Markdown state. The decode/convert/headings/word-count half lives in
     // Core; this class keeps the NSDocument shell around it.
@@ -817,39 +816,5 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         // without the app delegate (the tests). Idempotent and cheap.
         ScanSelectionPatch.install()
         return ReaderPage.self
-    }
-
-    func didMatchString(_ instance: PDFSelection) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { findSink?.findDidMatch(instance) }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.findSink?.findDidMatch(instance) }
-            }
-        }
-    }
-
-    /// PDFKit names the document the search ran in, which is what lets the find
-    /// controller tell its own search's end from a straggler belonging to a
-    /// document a Markdown reload has already replaced.
-    func documentDidEndDocumentFind(_ notification: Notification) {
-        let source = notification.object as? PDFDocument
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { deliverFindEnd(from: source) }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.deliverFindEnd(from: source) }
-            }
-        }
-    }
-
-    @MainActor
-    private func deliverFindEnd(from source: PDFDocument?) {
-        guard let sink = findSink else { return }
-        if let source {
-            sink.findDidEnd(in: source)
-        } else {
-            sink.findDidEnd()
-        }
     }
 }
