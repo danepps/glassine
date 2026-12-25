@@ -277,16 +277,21 @@ struct MarkdownAutolinksTests {
     @Test("Heading and footnote heading word counts use the tree before linking")
     func headingWordCount() {
         let markdown = "## Read https://example.com/a--b---c...d/it's/end now\n\nText.[^1]\n\n[^1]: ## Note https://example.com/n--te"
+        let texts = ["Read https://example.com/a\u{2013}b\u{2014}c\u{2026}d/it\u{2019}s/end now ",
+                     "Text. ", "Note https://example.com/n\u{2013}te "]
+        // The portable counter's words in the heading, body and note
+        // (example.com and it's are one word each), the same on every platform.
+        let portable = 10 + 1 + 5
+        #expect(texts.map(PortableWordCount.count) == [10, 1, 5])
         #if canImport(Darwin)
         var expected = 0
-        for text in ["Read https://example.com/a\u{2013}b\u{2014}c\u{2026}d/it\u{2019}s/end now ",
-                     "Text. ", "Note https://example.com/n\u{2013}te "] {
+        for text in texts {
             text.enumerateSubstrings(in: text.startIndex..<text.endIndex,
                                      options: [.byWords, .localized]) { _, _, _, _ in expected += 1 }
         }
+        #expect(expected == portable)
         #else
-        // Alphanumeric runs in the heading, body and note, counting it's once.
-        let expected = 11 + 1 + 6
+        let expected = portable
         #endif
         for output in [MarkdownHTML.Output.pdf, .preview] {
             let converted = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil, output: output)
@@ -318,6 +323,12 @@ struct MarkdownAutolinksTests {
     func wordCount() {
         // Text the old pipeline counted, as cmark leaves it (smart punctuation
         // applied), with the same separators the collector adds.
+        let texts = ["Read foo_https://example.com/a\u{2013}b now, it\u{2019}s at (https://x.example/y). ",
+                     "Note https://example.com/n_o\u{2013}te. "]
+        // The portable counter joins at underscores and inner points, and
+        // splits at dashes, the same on every platform.
+        let portable = 11 + 5
+        #expect(texts.map(PortableWordCount.count) == [11, 5])
         #if canImport(Darwin)
         func words(_ text: String) -> Int {
             var n = 0
@@ -325,11 +336,10 @@ struct MarkdownAutolinksTests {
                                      options: [.byWords, .localized]) { _, _, _, _ in n += 1 }
             return n
         }
-        let expected = words("Read foo_https://example.com/a\u{2013}b now, it\u{2019}s at (https://x.example/y). ")
-            + words("Note https://example.com/n_o\u{2013}te. ")
+        let expected = texts.map(words).reduce(0, +)
+        #expect(expected == portable)
         #else
-        // The portable counter splits at underscores and dashes.
-        let expected = 14 + 7
+        let expected = portable
         #endif
         let markdown = "Read foo_https://example.com/a--b now, it\u{2019}s at (https://x.example/y).[^1]\n\n[^1]: Note https://example.com/n_o--te.\n"
         let converted = MarkdownHTML.body(fromMarkdown: markdown, baseDirectory: nil)
