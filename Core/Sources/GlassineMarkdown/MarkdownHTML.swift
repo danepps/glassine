@@ -415,17 +415,8 @@ public enum MarkdownHTML {
             words += 1
         }
         #else
-        // Corelibs Foundation lacks .byWords. Count runs of Unicode letters
-        // and numbers, keeping contractions together.
-        var inWord = false
-        for character in text {
-            if character.isLetter || character.isNumber {
-                if !inWord { words += 1 }
-                inWord = true
-            } else if character != "'" && character != "’" {
-                inWord = false
-            }
-        }
+        // Corelibs Foundation lacks .byWords.
+        words = PortableWordCount.count(text)
         #endif
         return MarkdownStats(words: words)
     }
