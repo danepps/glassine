@@ -51,3 +51,7 @@ machine, account setup and anything else in the list above go in
 If something personal does get pushed, say so at once. Do not try to fix it
 with a follow-up commit and do not force-push: the owner decides how it is
 removed.
+
+## Putting decisions to Dan
+
+Put decisions to Dan one at a time (set 2026-12-31). When several wait for him, ask about one, wait for the answer, then ask the next: what the choice is in plain terms, the options, what you recommend and why, then the question on its own line, marked 'Decision N of M'. A report may say how many decisions are waiting; it does not list them for answering at once. Log each answer in `../glassine-notes/HANDOFF.md` with the date.
