@@ -16,6 +16,9 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_27.2.app
           swift --version
       - run: swift test --package-path Core
+      - name: Build the Mac app and test the reader
+        run: swift test --no-parallel
+        timeout-minutes: 15
 
   windows:
     runs-on: windows-latest
