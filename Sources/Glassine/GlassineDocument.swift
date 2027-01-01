@@ -45,7 +45,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     // Markdown state. The decode/convert/headings/word-count half lives in
     // Core; this class keeps the NSDocument shell around it.
     private var content: MarkdownContent?
-    private lazy var styling = MarkdownStyling.current
+    private var styling: MarkdownStyling?
 
     // Live reload can fail or still be printing. Keep the inputs that actually
     // produced our PDF together until its replacement succeeds.
@@ -180,7 +180,9 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             authorStampUnsaved = false
             hasSignatureFields = Self.containsSignatureFields(in: document)
         case .markdown:
-            // Only text work here; `pdf` stays nil until the renderer finishes.
+            // Snapshot the layout on open, before the window is created. A PDF
+            // never needs to resolve the Markdown stylesheet.
+            styling = .current
             content = try MarkdownDocumentModel.content(of: try Data(contentsOf: url), url: url)
         }
         sourceSignature = signature
@@ -353,7 +355,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     // MARK: Markdown rendering
 
     private func startRender() {
-        guard !isClosed, kind == .markdown, let content else { return }
+        guard !isClosed, kind == .markdown, let content, let styling else { return }
         // Repeated saves of the same bytes must not duplicate an in-flight
         // render. Only a completed failure makes those bytes retryable.
         renderNeedsRetry = false
