@@ -44,7 +44,7 @@ extension FindControllerDelegate {
 /// The pages are searched here (`PageTextSearch`) and not by PDFKit's
 /// `beginFindString`, which cannot match part of a ligature. The pacing is
 /// PDFKit's own: on the main thread, where PDFKit's objects belong, one page
-/// per turn of the run loop in its default mode. So hits show as they are
+/// (or one batch of a dense page) per turn in the default run-loop mode. So hits show as they are
 /// found, events are handled between pages, and the search stands still while
 /// the reader is scrolling or has a menu open.
 ///
@@ -150,9 +150,11 @@ public final class FindController {
         searchPage(0, of: document, token: searchToken)
     }
 
-    /// Search page `index` on the next turn of the run loop, then the one after
-    /// it, until the document ends or the search is retired.
-    private func searchPage(_ index: Int, of document: PDFDocument, token: Int) {
+    /// One continuous page can contain the whole document. Yield between
+    /// batches of PDFKit selections so the first hit and cancellation need
+    /// not wait for thousands of them. ArraySlice keeps the ranges in place.
+    private func searchPage(_ index: Int, of document: PDFDocument, token: Int,
+                            remaining: ArraySlice<NSRange>? = nil) {
         nextTurn { [weak self, weak document] in
             guard let self, let document,
                   document === self.document, token == self.searchToken else { return }
@@ -161,18 +163,28 @@ public final class FindController {
                 return
             }
             autoreleasepool {
-                let hits = document.page(at: index)?
-                    .selections(matching: self.lastQuery, options: Self.searchOptions) ?? []
-                for hit in hits {
-                    self.findDidMatch(hit)
-                    // Showing the first hit runs the platform's own code, which
-                    // may have started another search.
-                    guard token == self.searchToken else { return }
+                if let page = document.page(at: index) {
+                    let ranges = remaining ?? self.matchRanges(on: page)
+                    let batch = ranges.prefix(64)
+                    for range in batch {
+                        if let hit = page.selection(for: range) { self.findDidMatch(hit) }
+                        // Showing a hit can start a different query.
+                        guard token == self.searchToken else { return }
+                    }
+                    if batch.count < ranges.count {
+                        self.searchPage(index, of: document, token: token,
+                                        remaining: ranges.dropFirst(batch.count))
+                        return
+                    }
                 }
+                self.searchPage(index + 1, of: document, token: token)
             }
-            guard token == self.searchToken else { return }
-            self.searchPage(index + 1, of: document, token: token)
         }
+    }
+
+    private func matchRanges(on page: PDFPage) -> ArraySlice<NSRange> {
+        guard let text = page.string else { return [] }
+        return PageTextSearch(text).ranges(of: lastQuery, options: Self.searchOptions)[...]
     }
 
     /// Case- and accent-blind, so "cafe" finds "Café" and "Cafe" alike, and
@@ -253,23 +265,16 @@ public final class FindController {
 
     // MARK: Stepping
 
-    /// Move `delta` matches, wrapping. With no matches it starts the search
-    /// for `query`, unless that very search is still running -- ⌘G pressed
+    /// Move `delta` matches, wrapping. A change in the field starts a new
+    /// search even if the field's delayed action has not arrived. ⌘G pressed
     /// before the first hit of a large document arrives must wait for it, not
     /// cancel it and start over. Returns false when the query has already been
     /// searched for and came up empty, which is the caller's cue to beep.
     @discardableResult
     public func step(by delta: Int, query: String) -> Bool {
-        guard matches.isEmpty else {
-            showMatch(matchIndex + delta)
-            return true
-        }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, trimmed == lastQuery {
-            // Running: nothing to do yet. Finished: it came up empty.
-            return findInProgress
-        }
-        startFind(trimmed)
+        if search(query) { return true }
+        guard !matches.isEmpty else { return findInProgress || lastQuery.isEmpty }
+        showMatch(matchIndex + delta)
         return true
     }
 

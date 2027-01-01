@@ -161,17 +161,23 @@ extension MacAppTests {
 
                 var source = originalURL
                 for (index, destination) in [renamedURL, movedURL].enumerated() {
+                    let moveIndex = typesetter.requests.count
                     try await coordinatedMove(from: source, to: destination)
                     try await waitUntil { document.fileURL == destination && window.representedURL == destination }
                     #expect(document.pdf === installed)
-                    // Let the watcher finish its queued retarget and any debounce
-                    // from the move before editing the new path without coordination.
-                    try await Task.sleep(for: .milliseconds(400))
+                    // Even identical source needs the new title and base URL.
+                    // A later edit on that path must then render independently.
+                    try await waitUntil { typesetter.requests.count == moveIndex + 1 }
+                    #expect(typesetter.requests[moveIndex].baseURL == destination)
+                    installed = typesetter.succeed(moveIndex)
+                    #expect(document.pdf === installed)
                     let text = "# Revision \(index)\n\nSaved at \(destination.lastPathComponent)."
                     try text.write(to: destination, atomically: true, encoding: .utf8)
-                    try await waitUntil { typesetter.requests.count == index + 2 }
-                    #expect(typesetter.requests[index + 1].html.contains("Saved at \(destination.lastPathComponent)."))
-                    installed = typesetter.succeed(index + 1)
+                    let editIndex = moveIndex + 1
+                    try await waitUntil { typesetter.requests.count == editIndex + 1 }
+                    #expect(typesetter.requests[editIndex].html.contains("Saved at \(destination.lastPathComponent)."))
+                    #expect(typesetter.requests[editIndex].baseURL == destination)
+                    installed = typesetter.succeed(editIndex)
                     #expect(document.pdf === installed)
                     #expect(!FileManager.default.fileExists(atPath: source.path))
                     source = destination

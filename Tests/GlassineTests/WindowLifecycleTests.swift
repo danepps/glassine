@@ -411,6 +411,35 @@ extension MacAppTests {
             func releaseIfIdle() {}
         }
 
+        @Test("Two accepted exports can wait behind other work without cancelling one another")
+        func reviewTwoExports() async throws {
+            try await withEnvironment { folder in
+                let url = folder.appendingPathComponent("Memo.md")
+                try "# Memo".write(to: url, atomically: true, encoding: .utf8)
+                Prefs.markdownLayout = .continuous
+                let doc = try GlassineDocument(contentsOf: url, ofType: GlassineDocument.markdownType.identifier)
+                defer { doc.close() }
+                let printer = KeyedTypesetter()
+                doc.markdownTypesetter = printer
+                doc.makeWindowControllers()
+                try #require(printer.pending.count == 1)
+                printer.succeedFirst(height: 18_000)
+                try #require(doc.needsPaginatedOutput)
+                var completed = 0
+                for _ in 0..<2 {
+                    doc.paginatedDocumentForOutput { result in
+                        switch result {
+                        case .success: completed += 1
+                        case .failure: Issue.record("An accepted export was lost")
+                        }
+                    }
+                }
+                // Either two independent jobs or one shared render with two completions works.
+                while !printer.pending.isEmpty { printer.succeedFirst(height: 792) }
+                #expect(completed == 2)
+            }
+        }
+
         @Test("A print queued behind an export of a continuous document does not cancel it")
         func printDoesNotSupersedeExport() async throws {
             try await withEnvironment { folder in

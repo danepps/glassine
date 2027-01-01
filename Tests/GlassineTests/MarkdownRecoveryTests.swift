@@ -50,6 +50,28 @@ extension MacAppTests {
             #expect(printer.loads == ["document"])
         }
 
+        @Test("Closing a sleeping tab removes its waiting display job")
+        func reviewClosedTabWork() async throws {
+            try await AuthorFixture.withIsolatedPrefs {
+                _ = NSApplication.shared
+                let center = NotificationCenter()
+                let printer = LifecyclePrinter()
+                let renderer = MarkdownRenderer(printer: printer, workspaceNotifications: center)
+                center.post(name: NSWorkspace.willSleepNotification, object: nil)
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("GlassineWaiting-\(UUID()).md")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try "# Obsolete".write(to: url, atomically: true, encoding: .utf8)
+                let doc = try GlassineDocument(contentsOf: url, ofType: GlassineDocument.markdownType.identifier)
+                doc.markdownTypesetter = renderer
+                doc.makeWindowControllers()
+                doc.close()
+                renderer.render(html: "live", baseURL: nil, key: "live", layout: .pages) { _ in }
+                center.post(name: NSWorkspace.didWakeNotification, object: nil)
+                #expect(printer.loads == ["live"])
+            }
+        }
+
         @Test("A document closed while suspended cannot install a late render")
         func closeDuringSleep() async throws {
             _ = NSApplication.shared

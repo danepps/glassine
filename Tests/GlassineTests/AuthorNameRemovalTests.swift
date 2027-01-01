@@ -191,6 +191,29 @@ extension MacAppTests {
             #expect(!markdown.validateUserInterfaceItem(item))
         }
 
+        @Test("A competing revision cannot silently reverse Remove Author Names on save")
+        func reviewNameRemovalConflict() async throws {
+            let (doc, folder) = try mixed()
+            defer { doc.close(); try? FileManager.default.removeItem(at: folder) }
+            let url = try #require(doc.fileURL)
+            var replacement = try Data(contentsOf: url)
+            // A different file length with the same annotations and authors.
+            replacement.append(contentsOf: [0x0a, 0x0a])
+            var warnings = 0
+            doc.lostHighlightsHandler = { markdown, count in
+                warnings += 1
+                #expect(markdown.isEmpty && count == 0)
+            }
+            Fixture.edit(doc) { doc.clearAuthorNames() }
+            try #require(doc.isDocumentEdited && !doc.hasAuthorNames)
+            try replacement.write(to: url, options: .atomic)
+            let error = await Fixture.flush(doc)
+            #expect(try Data(contentsOf: url) == replacement)
+            #expect((error as? GlassineDocument.PDFSaveConflict) == .replaced)
+            #expect(warnings == 1)
+            #expect(!doc.isDocumentEdited && doc.hasAuthorNames)
+        }
+
         @Test("New highlights, named or not, keep the menu item current")
         func cacheFollowsEdits() async throws {
             try await Fixture.withIsolatedPrefs {

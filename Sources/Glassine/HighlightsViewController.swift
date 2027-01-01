@@ -18,7 +18,16 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
     /// large PDF for a list nobody is looking at, so it waits until the pane
     /// is shown or a highlight changes.
     var defersFirstRefresh = false
-    weak var document: GlassineDocument?
+    weak var document: GlassineDocument? {
+        didSet {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: .glassineHighlightsDidChange, object: oldValue)
+            if let document {
+                center.addObserver(self, selector: #selector(highlightsChanged(_:)),
+                                   name: .glassineHighlightsDidChange, object: document)
+            }
+        }
+    }
     var onSelect: ((SavedHighlight) -> Void)?
 
     var selectedHighlights: [SavedHighlight] {
@@ -110,17 +119,19 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
         if !defersFirstRefresh { refresh() }
     }
 
-    func refresh(select annotation: PDFAnnotation? = nil) {
+    // The document posts synchronously for every edit, including Undo and Redo.
+    // By the time the initiating action returns, it only needs to select a row.
+    @objc private func highlightsChanged(_ notification: Notification) { refresh() }
+
+    func refresh() {
         guard isViewLoaded else { return }
-        let selected = annotation.map { [$0] } ?? selectedHighlights.map(\.annotation)
-        let identities = Set(selected.map(ObjectIdentifier.init))
+        let identities = Set(selectedHighlights.map { ObjectIdentifier($0.annotation) })
         highlights = document?.savedHighlights ?? []
         isPopulated = true
         syncing = true
         table.reloadData()
         let rows = IndexSet(highlights.indices.filter { identities.contains(ObjectIdentifier(highlights[$0].annotation)) })
         table.selectRowIndexes(rows, byExtendingSelection: false)
-        if annotation != nil, let row = rows.first { table.scrollRowToVisible(row) }
         syncing = false
         status.stringValue = highlights.isEmpty ? "Select text to highlight it (⇧⌘H)"
             : "\(highlights.count) " + (highlights.count == 1 ? "highlight" : "highlights")
@@ -128,6 +139,15 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
         else if document?.canEditHighlights == false {
             status.stringValue = "Highlights are read-only in this PDF"
         }
+        updateActions()
+    }
+
+    func selectAddedHighlight(_ annotation: PDFAnnotation) {
+        guard let row = highlights.firstIndex(where: { $0.annotation === annotation }) else { return }
+        syncing = true
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+        syncing = false
         updateActions()
     }
 
@@ -151,7 +171,6 @@ final class HighlightsViewController: NSViewController, NSTableViewDataSource, N
         guard !selected.isEmpty, selected.allSatisfy({ document?.canEdit($0.annotation) == true }) else { return }
         let row = table.selectedRowIndexes.first ?? 0
         document?.removeHighlights(selected.map(\.annotation))
-        refresh()
         if !highlights.isEmpty {
             // Keep a row selected for the next Delete, but without `onSelect`
             // scrolling the reader to whichever highlight took the row.

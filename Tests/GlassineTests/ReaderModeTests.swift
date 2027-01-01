@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 extension MacAppTests {
     @Suite("Reader Mode", .serialized) @MainActor
     struct ReaderModeTests {
-        private func fixture(pages: Int = 3) throws -> (GlassineDocument, URL) {
+        private func fixture(pages: Int = 3, blank: Range<Int> = 0..<0) throws -> (GlassineDocument, URL) {
             _ = NSApplication.shared
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("reader-mode-\(UUID())")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -19,6 +19,10 @@ extension MacAppTests {
             let context = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
             for index in 0..<pages {
                 context.beginPDFPage(nil)
+                if blank.contains(index) {
+                    context.endPDFPage()
+                    continue
+                }
                 let text = NSAttributedString(string:
                     "Reader Mode page \(index + 1). A passage for selection and highlighting. " +
                     String(repeating: "A useful paragraph with room around it. ", count: 38),
@@ -144,6 +148,45 @@ extension MacAppTests {
             #expect(scans == 1 && !mode.isPreparing)
         }
 
+        @Test("Automatic margins include annotations added while using custom or original margins",
+              arguments: [true, false])
+        func inactiveCrop(custom: Bool) async throws {
+            let (document, folder) = try fixture()
+            defer { document.close(); try? FileManager.default.removeItem(at: folder) }
+            let pdf = try #require(document.pdf)
+            let view = ReaderPDFView(frame: CGRect(x: 0, y: 0, width: 700, height: 800))
+            view.document = pdf
+            let mode = ReaderModeController(document: document, pdfView: view)
+            var scans = 0
+            mode.onPreparationChanged = { if $0 { scans += 1 } }
+            mode.toggle()
+            try await waitUntil { view.readerModeActive && !mode.isPreparing }
+            let page = try #require(pdf.page(at: 1) as? ReaderPage)
+            let note = PDFAnnotation(bounds: CGRect(x: 555, y: 40, width: 30, height: 24),
+                                     forType: .square, withProperties: nil)
+            let initial = try #require(page.readerContentBounds)
+            try #require(!initial.contains(note.bounds))
+            if custom {
+                var settings = mode.settings
+                settings.automatic = false
+                mode.update(settings)
+                try await waitUntil { page.readerContentBounds != initial }
+            } else { mode.toggle() }
+            let inactive = page.readerContentBounds
+            page.addAnnotation(note)
+            mode.annotationsDidChange(on: [page])
+            #expect(page.readerContentBounds == inactive)
+            if custom {
+                var settings = mode.settings
+                settings.automatic = true
+                mode.update(settings)
+            } else { mode.toggle() }
+            try await waitUntil { page.readerContentBounds?.contains(note.bounds) == true }
+            let restored = try #require(page.readerContentBounds)
+            #expect(restored.contains(note.bounds) && scans == 1)
+            mode.toggle()
+        }
+
         @Test("A short document installs every page's trim in one transaction")
         func shortDocumentSingleInstall() async throws {
             let (document, folder) = try fixture(pages: 12)
@@ -209,6 +252,27 @@ extension MacAppTests {
             #expect(transactions.last?.trimmed.count == pageCount)
             #expect(transactions.last?.preparing == false && scans == 1)
             #expect(view.readerModeActive && view.displayBox == .artBox)
+        }
+
+        @Test("Blank batches keep full crops without repeating the same layout")
+        func blankBatches() async throws {
+            let count = ReaderModeController.progressivePageThreshold + 30
+            let (document, folder) = try fixture(pages: count, blank: 1..<count)
+            defer { document.close(); try? FileManager.default.removeItem(at: folder) }
+            let pdf = try #require(document.pdf)
+            let view = ReaderPDFView(frame: CGRect(x: 0, y: 0, width: 700, height: 800))
+            view.document = pdf
+            let mode = ReaderModeController(document: document, pdfView: view)
+            mode.readingPageIndex = { 0 }
+            var transactions = 0
+            mode.preservePosition = { changes in transactions += 1; changes() }
+            mode.toggle()
+            try await waitUntil { !mode.isPreparing }
+            #expect(transactions == 1)
+            let first = try #require(pdf.page(at: 0) as? ReaderPage)
+            let last = try #require(pdf.page(at: count - 1) as? ReaderPage)
+            #expect(try #require(first.readerContentBounds).width < first.bounds(for: .cropBox).width)
+            #expect(last.readerContentBounds == last.bounds(for: .cropBox))
         }
 
         @Test("A progressive scan stopped midway never installs stale batches and resumes from its known pages")

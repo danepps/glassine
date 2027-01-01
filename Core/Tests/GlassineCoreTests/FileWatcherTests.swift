@@ -40,6 +40,28 @@ struct FileWatcherTests {
         }
     }
 
+    @Test("An atomic save between the owner's read and watcher setup is reported once")
+    func readBeforeWatch() async throws {
+        try await withFile { url in
+            let date = Date(timeIntervalSince1970: 1_700_000_000)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            let read = try #require(FileWatcher.Signature(url: url))
+            try Data("other".utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            let replaced = try #require(FileWatcher.Signature(url: url))
+            #expect(replaced != read)
+            #expect(!replaced.matchesCrossVolumeMove(from: read))
+
+            let counter = Counter()
+            let watcher = FileWatcher(url: url, baseline: read) { counter.count += 1 }
+            defer { watcher.stop() }
+            try await waitUntil { counter.count == 1 }
+            watcher.poke()
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(counter.count == 1)
+        }
+    }
+
     @Test("A write the owner claims with acceptCurrentState is not reported")
     func ownWriteIsSwallowed() async throws {
         try await withFile { url in
@@ -83,6 +105,7 @@ struct FileWatcherTests {
             let counter = Counter()
             let watcher = FileWatcher(url: url) { counter.count += 1 }
             defer { watcher.stop() }
+            #expect(watcher.acceptCurrentState(at: destination) == nil)
             try Data("old file changed".utf8).write(to: url, options: .atomic)
             watcher.poke()
             // Keep delivery queued on main until after the URL switch.

@@ -276,12 +276,19 @@ public enum Prefs {
 
     // MARK: Markdown typography
 
+    // Resolve a custom stylesheet once per typography change. Other preferences
+    // (notably a continuous brightness slider) need no stylesheet I/O.
+    private static func postMarkdownChange() {
+        NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil,
+                                        userInfo: ["markdownStyling": MarkdownStyling.current])
+    }
+
     /// Stylesheet for rendered Markdown, by id. Default the Manuscript built-in.
     public static var markdownStyle: String {
         get { defaults.string(forKey: Key.markdownStyle) ?? MarkdownStyle.defaultID }
         set {
             defaults.set(newValue, forKey: Key.markdownStyle)
-            NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
+            postMarkdownChange()
         }
     }
 
@@ -290,7 +297,7 @@ public enum Prefs {
         get { MarkdownLayout(rawValue: defaults.integer(forKey: Key.markdownLayout)) ?? .pages }
         set {
             defaults.set(newValue.rawValue, forKey: Key.markdownLayout)
-            NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
+            postMarkdownChange()
         }
     }
 
@@ -303,7 +310,7 @@ public enum Prefs {
         set {
             guard markdownFontSizes.contains(newValue) else { return }
             defaults.set(newValue, forKey: Key.markdownFontSize)
-            NotificationCenter.default.post(name: .glassinePrefsChanged, object: nil)
+            postMarkdownChange()
         }
     }
 

@@ -726,6 +726,39 @@ struct MarkdownFootnoteTests {
         #expect(html.components(separatedBy: "<li id=\"fn-a\">").count - 1 == 1)
     }
 
+    @Test("A repeated reference cannot take another footnote's back-link target")
+    func reviewFootnoteCollision() throws {
+        let html = convert("""
+        First.[^a] Again.[^a] Other.[^a-2]
+
+        [^a]: First note.
+        [^a-2]: Other note.
+        """).html
+        let targets = html.components(separatedBy: "class=\"fnback\" href=\"#").dropFirst()
+            .map { String($0.prefix { $0 != "\"" }) }
+        try #require(targets.count == 2)
+        #expect(Set(targets).count == 2)
+        for target in targets {
+            #expect(html.components(separatedBy: "id=\"\(target)\"").count - 1 == 1)
+        }
+    }
+
+    @Test("Heading ids skip rendered footnotes, their markers and their repeat targets")
+    func headingAndFootnoteIDs() {
+        let converted = convert("""
+        # FN A
+        # FNREF A
+        # FNREF A 2
+        # FN Unused
+
+        First.[^a] Again.[^a]
+
+        [^a]: First note.
+        [^unused]: Another note.
+        """)
+        #expect(converted.headings.map(\.slug) == ["fn-a-1", "fnref-a-1", "fnref-a-2-1", "fn-unused"])
+    }
+
     @Test("Numbering follows first reference, not the order of the definitions")
     func numberingByReference() {
         let html = convert("""

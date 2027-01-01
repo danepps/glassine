@@ -37,15 +37,21 @@ extension GlassineDocument {
 
     @objc func removeAuthorNames(_ sender: Any?) {
         let count = authorNameCount
-        guard canEditHighlights, count > 0, let window = windowControllers.first?.window else { return }
+        guard canEditHighlights, count > 0, let reviewed = pdf,
+              let window = windowControllers.first?.window else { return }
         let alert = NSAlert()
         alert.messageText = Self.authorRemovalQuestion(count: count)
         alert.informativeText = count == 1 ? "The annotation itself is kept." : "The annotations themselves are kept."
         alert.addButton(withTitle: "Remove Names")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            self?.clearAuthorNames()
+        alert.beginSheetModal(for: window) { [weak self, weak reviewed] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            // A disk reload while the sheet was up can change the annotations.
+            guard let reviewed, self.pdf === reviewed else {
+                self.removeAuthorNames(nil)
+                return
+            }
+            self.clearAuthorNames()
         }
     }
 

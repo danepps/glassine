@@ -57,14 +57,14 @@ final class SearchResultsViewController: NSViewController, NSTableViewDataSource
         ])
     }
 
-    func update(_ selections: [PDFSelection], current: Int) {
+    /// The controller clears the list at the start of every new query.
+    /// Batches within that query only append, so no prefix comparison is needed.
+    func update(_ selections: [PDFSelection], current: Int, appending: Bool = false) {
         _ = view
-        let isAppend = selections.count >= matches.count &&
-            zip(matches, selections).allSatisfy { $0 === $1 }
         let previousCount = matches.count
         matches = selections
         syncing = true
-        if isAppend {
+        if appending && selections.count >= previousCount {
             if selections.count > previousCount {
                 // No insertion animation or delayed selection adjustment: rows
                 // already displayed retain their identity as a batch arrives.

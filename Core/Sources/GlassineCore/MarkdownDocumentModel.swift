@@ -18,16 +18,22 @@ public struct RenderedMarkdown {
 /// `NSPrintOperation` on the Mac, `UIPrintPageRenderer` / `createPDF` on iOS.
 @MainActor
 public protocol MarkdownTypesetter: AnyObject {
-    /// `key` identifies the document: queuing a second job with the same key
-    /// drops the first (its completion gets `.superseded`).
+    /// A new job supersedes a waiting job with the same key.
     func render(html: String,
                 baseURL: URL?,
                 key: String,
                 layout: MarkdownLayout,
                 completion: @escaping (Result<RenderedMarkdown, Error>) -> Void)
+    /// Retire a waiting job for this key, leaving any active render alone.
+    func cancelPending(key: String)
     /// Let go of whatever the typesetter is holding once nothing has needed it
     /// for a while.
     func releaseIfIdle()
+}
+
+public extension MarkdownTypesetter {
+    /// A typesetter without a queue has no pending work to discard.
+    func cancelPending(key: String) {}
 }
 
 /// Everything a Markdown document carries besides its rendered pages: the

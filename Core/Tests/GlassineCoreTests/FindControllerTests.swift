@@ -241,6 +241,37 @@ struct FindControllerTests {
         #expect(controller.matchIndex == 3)
     }
 
+    @Test("A dense page yields after the first hits and cancels outstanding selections")
+    func densePageCancellation() throws {
+        let document = makeTextPDF(pages: [String(repeating: "word ", count: 300) + "finish"])
+        let (controller, _, _, turns) = makeHarness(document)
+        let count = document.findString("word", withOptions: []).count
+        try #require(count > 64)
+        controller.startFind("word")
+        turns.take()
+        #expect(controller.matches.count > 0 && controller.matches.count < count)
+        controller.startFind("finish")
+        turns.takeAll()
+        #expect(controller.matches.map(\.string) == ["finish"])
+        controller.startFind("word")
+        turns.takeAll()
+        #expect(controller.matches.count == count)
+    }
+
+    @Test("Return after typing a different query cannot step through the old results")
+    func reviewStepAfterEditing() {
+        let document = makeDocument()
+        let (controller, delegate, _, turns) = makeHarness(document)
+        controller.search("alpha")
+        turns.takeAll()
+        #expect(controller.matches.count == 24)
+        #expect(controller.step(by: 1, query: "omega"))
+        turns.takeAll()
+        #expect(controller.lastQuery == "omega")
+        #expect(controller.matches.map(\.string) == ["omega"])
+        #expect(delegate.shown == [0, 0])
+    }
+
     @Test("Stepping a query that already found nothing reports failure")
     func steppingWithNothingToStepTo() async {
         let document = makeDocument()
