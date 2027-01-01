@@ -636,7 +636,12 @@ final class ImageHoldoutOverlay: NSView {
         #endif
         let transform = page.transform(for: box)
         let stamp = images.annotationStamp
+        // A verdict belongs to the picture, not the fragment visible through
+        // today's Reader Mode margins. Draw the holdout itself at the clipped size.
         let needsVerdict = images.isPhotograph[key.index] == nil
+        let picture = images.rects[key.index].intersection(page.bounds(for: .cropBox))
+        let classifier = RenderJob(pageRef: pageRef, transform: page.transform(for: .cropBox),
+                                   rect: picture.isEmpty ? rect : picture)
         let annotations = page.displaysAnnotations
             ? page.annotations.filter { $0.shouldDisplay && $0.type != "Popup" && $0.bounds.intersects(rect) }
             : []
@@ -652,10 +657,11 @@ final class ImageHoldoutOverlay: NSView {
         worker.async { [weak self] in
             var verdict: Bool?
             if needsVerdict {
-                let sample = job.boxRect.width > job.boxRect.height
-                    ? CGSize(width: side, height: max(1, (side * job.boxRect.height / job.boxRect.width).rounded()))
-                    : CGSize(width: max(1, (side * job.boxRect.width / job.boxRect.height).rounded()), height: side)
-                verdict = job.draw(pixelSize: sample)?.makeImage().map(ImageHoldout.looksLikePhotograph) ?? false
+                let size = classifier.boxRect.size
+                let sample = size.width > size.height
+                    ? CGSize(width: side, height: max(1, (side * size.height / size.width).rounded()))
+                    : CGSize(width: max(1, (side * size.width / size.height).rounded()), height: side)
+                verdict = classifier.draw(pixelSize: sample)?.makeImage().map(ImageHoldout.looksLikePhotograph) ?? false
             }
             let context = verdict == false || fail ? nil : job.draw(pixelSize: pixelSize)
             DispatchQueue.main.async {

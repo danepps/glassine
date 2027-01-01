@@ -45,7 +45,22 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     // Markdown state. The decode/convert/headings/word-count half lives in
     // Core; this class keeps the NSDocument shell around it.
     private var content: MarkdownContent?
-    private var styling = MarkdownStyling.current
+    private lazy var styling = MarkdownStyling.current
+
+    // Live reload can fail or still be printing. Keep the inputs that actually
+    // produced our PDF together until its replacement succeeds.
+    private struct MarkdownRevision {
+        let content: MarkdownContent
+        let styling: MarkdownStyling
+        let baseURL: URL?
+        let title: String
+
+        func html(for style: MarkdownStyling) -> String {
+            MarkdownHTML.page(body: content.html, title: title, styling: style)
+        }
+    }
+    private var installedMarkdown: MarkdownRevision?
+
     /// A failed refresh leaves the last good PDF on screen. Identical bytes
     /// from a later save still need a retry until a new render succeeds.
     private var renderNeedsRetry = false
@@ -54,11 +69,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     var markdownTypesetter: MarkdownTypesetter?
     /// Word count of the Markdown behind the current render; nil for a PDF.
     /// The window shows it as its subtitle.
-    var markdownStats: MarkdownStats? { content?.stats }
+    var markdownStats: MarkdownStats? { installedMarkdown?.content.stats ?? content?.stats }
     /// True while the PDF on screen is a Markdown document laid out as one tall
     /// page: the reader's indicator then shows reading progress as a percentage,
     /// because "1 of 1" would say nothing.
-    private(set) var isContinuousMarkdown = false
+    var isContinuousMarkdown: Bool { installedMarkdown?.styling.layout == .continuous }
     private var watcher: FileWatcher?
     /// Reloads, in order: two saves in quick succession are two conversions
     /// racing on a concurrent queue, and without this the slower one could
@@ -71,12 +86,6 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     // NSDocumentController creates a new instance when reopening a closed file.
     // A retained export completion must not reactivate this reader.
     private var isClosed = false
-    /// Where the reader is, as an outline entry, recorded just before a
-    /// re-render and handed to the window once the replacement is installed. A
-    /// page index and a point mean nothing across a re-typesetting that moved
-    /// every page break -- or, going Pages → Continuous, collapsed them all into
-    /// one page.
-    private var pendingAnchor: ReadingAnchor?
     /// Identifies this document to the renderer's job queue, so a second render
     /// of the same file supersedes one still waiting.
     private let renderKey = UUID().uuidString
@@ -101,20 +110,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     /// baseline. Capture it ourselves: read(from:) runs before NSDocument has
     /// finished updating fileModificationDate, and a move can adopt a watcher
     /// baseline before an outside revision was displayed.
-    private var pdfSourceSignature: PDFSourceSignature?
-
-    private struct PDFSourceSignature: Equatable {
-        let size: Int64
-        let modified: TimeInterval
-
-        init?(url: URL) {
-            var info = stat()
-            guard stat(url.path, &info) == 0 else { return nil }
-            size = Int64(info.st_size)
-            modified = TimeInterval(info.st_mtimespec.tv_sec)
-                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
-        }
-    }
+    private var sourceSignature: FileWatcher.Signature?
     private(set) var hasSignatureFields = false
     var highlightPageCache: [ObjectIdentifier: [SavedHighlight]] = [:]
     /// Whether any page holds a highlight, once someone has asked. Menu
@@ -155,14 +151,14 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     }
 
     override func read(from url: URL, ofType typeName: String) throws {
+        // Capture the revision first so a rewrite during the read cannot
+        // be claimed as the revision we just loaded.
+        let signature = FileWatcher.Signature(url: url)
         kind = Self.kind(forType: typeName, url: url)
         switch kind {
         case .pdf:
             // Own the backing bytes: safe-save replaces the file, and a sync
             // client or network volume must not invalidate PDFKit's lazy reads.
-            // Capture the revision first so a rewrite during the read cannot
-            // be claimed as the revision we just loaded.
-            let signature = PDFSourceSignature(url: url)
             let bytes = try Data(contentsOf: url)
             guard let document = PDFDocument(data: bytes) else {
                 throw NSError(
@@ -177,7 +173,6 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             document.delegate = self
             pdfSourceByteCount = bytes.count
             pdfSourceBytes = bytes
-            pdfSourceSignature = signature
             pdf = document
             highlightPageCache.removeAll()
             cachedHasHighlights = nil
@@ -188,6 +183,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             // Only text work here; `pdf` stays nil until the renderer finishes.
             content = try MarkdownDocumentModel.content(of: try Data(contentsOf: url), url: url)
         }
+        sourceSignature = signature
         // Not noted in Recents here: revert and every outside rewrite come
         // through read too, and are not opens. See makeWindowControllers.
     }
@@ -205,14 +201,31 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
 
     // MARK: Saving highlights
 
+    enum PDFSaveConflict: LocalizedError {
+        case replaced, unavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .replaced: return "The PDF changed on disk. Your edits were not saved."
+            case .unavailable: return "The changed PDF could not be reloaded. Your edits are still unsaved."
+            }
+        }
+    }
+
+    private func saveHighlights(automatically: Bool = false) {
+        flushHighlights { [weak self] error in
+            guard let error else { return }
+            // A replacement has its own recovery sheet. An automatic save
+            // during a partial write should wait quietly for the next event.
+            if let conflict = error as? PDFSaveConflict, conflict == .replaced || automatically { return }
+            self?.presentError(error)
+        }
+    }
+
     func scheduleHighlightSave() {
         guard !isClosed else { return }
         pendingHighlightSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.flushHighlights { [weak self] error in
-                if let error { self?.presentError(error) }
-            }
-        }
+        let work = DispatchWorkItem { [weak self] in self?.saveHighlights(automatically: true) }
         pendingHighlightSave = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
@@ -222,9 +235,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     func saveAuthorStamp() {
         guard !isClosed else { return }
         authorStampUnsaved = true
-        flushHighlights { [weak self] error in
-            if let error { self?.presentError(error) }
-        }
+        saveHighlights()
     }
 
     /// Used by the debounce, Command-S and close review. NSDocument still owns
@@ -251,9 +262,16 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         // until the writer's next event reloads it; a close then reviews them.
         // A missing file is left to the save, as before: it either fails with
         // an error or recreates the file, and a writer still writes after it.
-        if let current = PDFSourceSignature(url: url), current != pdfSourceSignature {
-            MainActor.assumeIsolated { reloadPDFFromDisk() }
-            finishHighlightSave(error: nil)
+        if let current = FileWatcher.Signature(url: url), current != sourceSignature {
+            // Wait for recovery before letting a close or quit remove the
+            // window. A later save belongs to the newly installed document.
+            let replies = highlightSaveCompletions
+            highlightSaveCompletions.removeAll()
+            MainActor.assumeIsolated {
+                reloadPDFFromDisk { conflict in
+                    for reply in replies { reply(conflict) }
+                }
+            }
             return
         }
         highlightSaveInProgress = true
@@ -277,9 +295,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
 
     override func save(_ sender: Any?) {
         guard kind == .pdf, fileURL != nil else { super.save(sender); return }
-        flushHighlights { [weak self] error in
-            if let error { self?.presentError(error) }
-        }
+        saveHighlights()
     }
 
     override func save(to url: URL, ofType typeName: String,
@@ -297,9 +313,8 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             // completion. Do not mistake that URL change for an outside edit,
             // or let a save to a former location claim the new file's state.
             if error == nil, !isClosed, kind == .pdf, fileURL == url {
-                pdfSourceSignature = PDFSourceSignature(url: url)
+                sourceSignature = watcher?.acceptCurrentState(at: url) ?? FileWatcher.Signature(url: url)
                 pdfSourceBytes = nil
-                watcher?.acceptCurrentState()
                 // The copy is now the open document; the original stays where
                 // its own open left it.
                 if saveOperation == .saveAsOperation {
@@ -338,19 +353,17 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     // MARK: Markdown rendering
 
     private func startRender() {
-        guard !isClosed, kind == .markdown, let bodyHTML = content?.html else { return }
+        guard !isClosed, kind == .markdown, let content else { return }
         // Repeated saves of the same bytes must not duplicate an in-flight
         // render. Only a completed failure makes those bytes retryable.
         renderNeedsRetry = false
         renderGeneration += 1
         let generation = renderGeneration
-        let html = MarkdownHTML.page(body: bodyHTML,
-                                     title: displayName ?? "",
-                                     styling: styling)
-        let layout = styling.layout
+        let revision = MarkdownRevision(content: content, styling: styling,
+                                        baseURL: fileURL, title: displayName ?? "")
         let typesetter = markdownTypesetter ?? MarkdownRenderer.shared
-        typesetter.render(html: html, baseURL: fileURL, key: renderKey,
-                          layout: layout) { [weak self] result in
+        typesetter.render(html: revision.html(for: revision.styling), baseURL: revision.baseURL,
+                          key: renderKey, layout: revision.styling.layout) { [weak self] result in
             guard let self, !self.isClosed, generation == self.renderGeneration else { return }
             // "First" is a fact about the document, not about which event asked
             // for this render: a save or a style change that lands before the
@@ -360,7 +373,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             let initial = (self.pdf == nil)
             switch result {
             case .success(let rendered):
-                self.install(rendered, initial: initial, layout: layout)
+                self.install(rendered, initial: initial, revision: revision)
             case .failure(let error):
                 // Preserve the last good PDF, but allow the next save to retry
                 // even when its bytes match the revision that just failed.
@@ -372,41 +385,27 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         }
     }
 
-    /// Note where the reader is, by heading, before a re-render throws the
-    /// current pagination away.
-    @MainActor
-    private func captureAnchor() {
-        guard kind == .markdown, pdf != nil else { return }
-        pendingAnchor = (windowControllers.first as? ReaderWindowController)?.readingAnchor
-    }
-
-    private func install(_ rendered: RenderedMarkdown,
-                         initial: Bool,
-                         layout: MarkdownLayout) {
-        isContinuousMarkdown = (layout == .continuous)
+    private func install(_ rendered: RenderedMarkdown, initial: Bool, revision: MarkdownRevision) {
+        installedMarkdown = revision
         // The delegate has to be in place before anything asks for a page:
         // PDFKit calls classForPage lazily, and a page vended before this is set
         // would be a plain PDFPage, which cannot draw dark-mode find highlights.
         rendered.document.delegate = self
-        MarkdownDocumentModel.applyOutline(content?.headings ?? [], to: rendered.document)
+        MarkdownDocumentModel.applyOutline(revision.content.headings, to: rendered.document)
         pdf = rendered.document
         if let url = fileURL,
            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]) {
             fileModificationDate = values.contentModificationDate
         }
-        var info: [AnyHashable: Any] = ["initial": initial]
-        if let anchor = pendingAnchor { info["anchor"] = anchor }
-        pendingAnchor = nil
         NotificationCenter.default.post(name: .glassineDocumentDidReplacePDF,
-                                        object: self,
-                                        userInfo: info)
+                                        object: self, userInfo: ["initial": initial])
     }
 
     // MARK: Reloading
 
     private func startWatching() {
         guard !isClosed, let url = fileURL, watcher == nil else { return }
-        watcher = FileWatcher(url: url) { [weak self] in
+        watcher = FileWatcher(url: url, baseline: sourceSignature) { [weak self] in
             guard let self else { return }
             switch self.kind {
             case .markdown: self.reloadFromDisk()
@@ -428,60 +427,78 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     /// would silently put the old pages back. The dropped ones are offered
     /// back as Markdown, so the reader can paste them somewhere safe.
     @MainActor
-    private func reloadPDFFromDisk(onlyIfChanged: Bool = false) {
-        guard !isClosed, kind == .pdf, let url = fileURL, let type = fileType else { return }
-        // Our own save is landing; its completion re-baselines the watcher.
-        guard !highlightSaveInProgress, pdfSavesInProgress == 0 else { return }
+    private func reloadPDFFromDisk(onConflict: @escaping (PDFSaveConflict) -> Void = { _ in }) {
+        // A preflight reload can win the race with the watcher. Never revert
+        // the same revision twice: the reader may have edited it in between.
+        guard !isClosed, kind == .pdf, let url = fileURL, let type = fileType,
+              !highlightSaveInProgress, pdfSavesInProgress == 0,
+              let current = FileWatcher.Signature(url: url), current != sourceSignature else {
+            onConflict(.unavailable)
+            return
+        }
         do {
-            // An unchanged rename must preserve unsaved highlights and undo.
-            // Size and modification time survive moves between volumes, unlike
-            // an inode, and comparing them never reads or hashes the PDF bytes.
-            if onlyIfChanged, let current = PDFSourceSignature(url: url),
-               current == pdfSourceSignature { return }
             // Excerpts are value snapshots; the old pages are gone after revert.
+            let edited = isDocumentEdited || authorStampUnsaved
             let pending: [HighlightExcerpt] = isDocumentEdited ? savedHighlights.map(\.excerpt) : []
             try revert(toContentsOf: url, ofType: type)
+            guard edited else { onConflict(.replaced); return }
+            // Identical excerpts may appear more than once. Each surviving
+            // copy can account for only one old annotation.
+            var surviving: [HighlightExcerpt: Int] = [:]
             if !pending.isEmpty {
-                // read(from:) cleared the page cache, so this is the new file.
-                let surviving = Set(savedHighlights.map(\.excerpt))
-                let lost = pending.filter { !surviving.contains($0) }
-                if !lost.isEmpty {
-                    let markdown = HighlightMarkdown.render(lost,
-                        title: url.deletingPathExtension().lastPathComponent, sourceURL: url)
-                    offerLostHighlights(markdown: markdown, count: lost.count)
-                }
+                for item in savedHighlights { surviving[item.excerpt, default: 0] += 1 }
+            }
+            let lost = pending.filter { excerpt in
+                guard let count = surviving[excerpt], count > 0 else { return true }
+                surviving[excerpt] = count - 1
+                return false
+            }
+            // Deletions and changes to author names have no excerpt to copy.
+            let markdown = lost.isEmpty ? "" : HighlightMarkdown.render(lost,
+                title: url.deletingPathExtension().lastPathComponent, sourceURL: url)
+            offerLostHighlights(markdown: markdown, count: lost.count) {
+                onConflict(.replaced)
             }
         } catch {
             // Usually a file caught half-written; the writer's next event brings
             // another try. Until then the last good PDF stays on screen, and
             // a highlight save, seeing another revision, writes nothing.
             NSLog("Glassine: could not reload \(url.lastPathComponent): \(error)")
+            onConflict(.unavailable)
         }
     }
 
     /// Tests set this to observe what an outside rewrite dropped; nil in the app.
     var lostHighlightsHandler: ((_ markdown: String, _ count: Int) -> Void)?
 
-    /// Tell the reader that highlights they had just made are not in the
-    /// rewritten file, and let them copy them before they are gone.
+    /// Warn even when a discarded edit has no excerpt, and offer to copy
+    /// any recoverable highlights before allowing the document to close.
     @MainActor
-    private func offerLostHighlights(markdown: String, count: Int) {
+    private func offerLostHighlights(markdown: String, count: Int, completion: @escaping () -> Void) {
         if let lostHighlightsHandler {
             lostHighlightsHandler(markdown, count)
+            completion()
             return
         }
-        guard let window = windowControllers.first?.window else { return }
+        guard let window = windowControllers.first?.window else { completion(); return }
         let alert = NSAlert()
         alert.messageText = "“\(displayName ?? fileURL?.lastPathComponent ?? "This PDF")” was changed by another program."
-        alert.informativeText = count == 1
-            ? "A highlight or note you had just made was not yet saved and is not in the new version."
-            : "\(count) highlights or notes you had just made were not yet saved and are not in the new version."
-        alert.addButton(withTitle: "Copy as Markdown")
-        alert.addButton(withTitle: "Discard")
+        alert.informativeText = "Glassine loaded the version on disk. Your unsaved edits were discarded. " +
+            "Author names you removed may still be present. Check the PDF before sharing it."
+        if count > 0 {
+            alert.informativeText += count == 1
+                ? "\n\nYou can copy one missing highlight or note."
+                : "\n\nYou can copy \(count) missing highlights or notes."
+            alert.addButton(withTitle: "Copy as Markdown")
+            alert.addButton(withTitle: "Discard")
+        } else {
+            alert.addButton(withTitle: "OK")
+        }
         alert.beginSheetModal(for: window) { response in
+            defer { completion() }
             // No canCopyText gate: these are the reader's own highlights, and
             // only editable, unencrypted PDFs can have them.
-            guard response == .alertFirstButtonReturn else { return }
+            guard count > 0, response == .alertFirstButtonReturn else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(markdown, forType: .string)
         }
@@ -499,7 +516,6 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             guard let self, !self.isClosed,
                   self.content?.hash != fresh.hash || self.renderNeedsRetry else { return }
             self.content = fresh
-            self.captureAnchor()
             self.startRender()
         }
         return made
@@ -553,12 +569,22 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     private func fileURLChanged() {
         guard !isClosed, let watcher else { return }
         invalidateReloads()
+        // WebKit resolves relative links against the source URL. Even identical
+        // Markdown needs a new render after a move. Retire the old URL's job.
+        if kind == .markdown {
+            renderGeneration += 1
+            renderNeedsRetry = true
+        }
         guard let url = fileURL else {
             watcher.stop()
             self.watcher = nil
             return
         }
-        watcher.retarget(to: url)
+        let moved = watcher.retarget(to: url)
+        if kind == .pdf, pdfSavesInProgress == 0, let moved, let old = sourceSignature,
+           moved.matchesCrossVolumeMove(from: old) {
+            sourceSignature = moved
+        }
         // Retargeting adopts the current signature and retires old callbacks.
         // Recover an unseen revision using the last-read or saved baseline, so
         // an unchanged move does not discard PDF edits. A pending highlight
@@ -570,7 +596,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             guard let self, !self.isClosed, self.fileURL == url else { return }
             switch self.kind {
             case .markdown: self.reloadFromDisk()
-            case .pdf: self.reloadPDFFromDisk(onlyIfChanged: true)
+            case .pdf: self.reloadPDFFromDisk()
             }
         }
     }
@@ -589,7 +615,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         watcher = nil
         MainActor.assumeIsolated { invalidateReloads() }
         super.close()
-        if kind == .markdown { MarkdownRenderer.shared.releaseIfIdle() }
+        if kind == .markdown {
+            let typesetter = markdownTypesetter ?? MarkdownRenderer.shared
+            typesetter.cancelPending(key: renderKey)
+            typesetter.releaseIfIdle()
+        }
     }
 
     // MARK: Typography
@@ -601,15 +631,11 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
             self, selector: #selector(prefsChanged), name: .glassinePrefsChanged, object: nil)
     }
 
-    @objc private func prefsChanged() {
-        guard !isClosed else { return }
-        let current = MarkdownStyling.current
-        guard kind == .markdown, current != styling else { return }
+    @objc private func prefsChanged(_ notification: Notification) {
+        guard !isClosed, kind == .markdown,
+              let current = notification.userInfo?["markdownStyling"] as? MarkdownStyling,
+              current != styling else { return }
         styling = current
-        // The Markdown itself has not changed, only the stylesheet wrapped
-        // around it, so the cached body is reused as is -- but every page break
-        // moves, so where the reader is has to be remembered by heading.
-        MainActor.assumeIsolated { captureAnchor() }
         startRender()
     }
 
@@ -681,7 +707,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     }
 
     @objc func exportAsPDF(_ sender: Any?) {
-        guard let window = windowControllers.first?.window else { return }
+        guard outputReady, let window = windowControllers.first?.window else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.canCreateDirectories = true
@@ -704,37 +730,38 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         }
     }
 
-    /// True when what is on screen is not what should leave the app: a
-    /// continuous Markdown render is one 40-inch page, which is a way to read
-    /// and not a thing to hand someone or feed a printer.
-    /// Use the installed layout: the Pages preference can change before its
-    /// asynchronous render has replaced the continuous PDF.
+    // A mouse gesture can keep the old PDF on screen for a little longer.
+    // Do not offer output from the replacement until it reaches the view.
+    private var outputReady: Bool {
+        guard pdf != nil else { return false }
+        return MainActor.assumeIsolated {
+            (windowControllers.first as? ReaderWindowController)?.isHoldingReplacement != true
+        }
+    }
+
+    /// A continuous render is one tall page. Print and export paginate it even
+    /// if a change of layout is still rendering in the background.
     var needsPaginatedOutput: Bool { kind == .markdown && isContinuousMarkdown }
 
-    /// The document an export or a print should use. Output is always
-    /// paginated, so a continuous render is typeset a second time under its own
-    /// renderer key, one per `purpose` -- the document's own render is not
-    /// superseded, and a print does not cancel a waiting export -- and given
-    /// the same outline. Anything else is what is already on screen.
+    /// Only display refreshes supersede one another. Two accepted exports can
+    /// be waiting for different destinations at the same time.
     func paginatedDocumentForOutput(
         purpose: String = "export",
         _ completion: @escaping (Swift.Result<PDFDocument, Error>) -> Void
     ) {
-        guard needsPaginatedOutput, let bodyHTML = content?.html else {
-            guard let pdf else {
-                completion(.failure(Self.nothingToExport))
-                return
-            }
+        guard outputReady, let pdf else {
+            completion(.failure(Self.nothingToExport))
+            return
+        }
+        guard needsPaginatedOutput, let revision = installedMarkdown else {
             completion(.success(pdf))
             return
         }
-        let html = MarkdownHTML.page(body: bodyHTML,
-                                     title: displayName ?? "",
-                                     styling: styling.paginated)
-        let outline = content?.headings ?? []
+        let html = revision.html(for: revision.styling.paginated)
+        let outline = revision.content.headings
         let typesetter = markdownTypesetter ?? MarkdownRenderer.shared
-        typesetter.render(html: html, baseURL: fileURL, key: renderKey + "." + purpose,
-                          layout: .pages) { result in
+        typesetter.render(html: html, baseURL: revision.baseURL,
+                          key: purpose + "." + UUID().uuidString, layout: .pages) { result in
             switch result {
             case .success(let rendered):
                 MarkdownDocumentModel.applyOutline(outline, to: rendered.document)
@@ -753,7 +780,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         // Export never re-reads the path: a rewrite Glassine has not yet
         // reloaded (or a half-written file) would otherwise be exported in
         // place of what is on screen.
-        if kind == .pdf, !isDocumentEdited, let bytes = pdfSourceBytes {
+        if kind == .pdf, outputReady, !isDocumentEdited, let bytes = pdfSourceBytes {
             completion(.success(bytes))
             return
         }
@@ -774,7 +801,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
     /// Cheap enough for menu validation; preparing a print copy happens only
     /// after the user invokes Print. Markdown waits for its first render.
     var canPrint: Bool {
-        guard let pdf else { return false }
+        guard outputReady, let pdf else { return false }
         return !pdf.isLocked && pdf.allowsPrinting && pdf.pageCount > 0
     }
 
@@ -800,7 +827,7 @@ final class GlassineDocument: NSDocument, PDFDocumentDelegate {
         userInfo: [NSLocalizedDescriptionKey: "There is nothing to export yet."])
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(exportAsPDF(_:)) { return pdf != nil }
+        if item.action == #selector(exportAsPDF(_:)) { return outputReady }
         if item.action == #selector(exportHighlightsAsMarkdown(_:)) { return hasHighlights && canCopyText }
         if item.action == #selector(removeAuthorNames(_:)) { return canEditHighlights && hasAuthorNames }
         if item.action == #selector(save(_:)) || item.action == #selector(saveAs(_:)) {

@@ -255,10 +255,15 @@ final class ReaderPDFView: PDFView {
     /// The plain-text address at a point in this view's coordinates, joined
     /// across the lines it wrapped over (see `PDFPage.textLinkURL(at:)`).
     func textLink(atViewPoint point: NSPoint) -> URL? {
-        guard let page = page(for: point, nearest: false), page.string != nil else { return nil }
+        guard let page = page(for: point, nearest: false), let text = page.string else { return nil }
         let pagePoint = convert(point, to: page)
         // A real link annotation wins; PDFKit handles those correctly.
         if page.annotation(at: pagePoint)?.type == "Link" { return nil }
+        // An address needs a scheme, an @ or a domain separator. Avoid a
+        // selection per character on a tall page of ordinary prose. A domain
+        // may have a non-ASCII separator. A period before whitespace cannot
+        // join a wrapped address (see TextLinks.wrapEnders).
+        guard text.range(of: #"[:@。．｡]|\.\S"#, options: .regularExpression) != nil else { return nil }
         // Not PDFKit's `characterIndex(at:)`, whose offset slips by a line
         // break per line; and on a scan under OCR text it names the page
         // image. See `linkCharacterIndex(at:)`.
@@ -566,6 +571,20 @@ final class ReaderPDFView: PDFView {
             : documentView.bounds.maxY - clip.bounds.height - clamped
         clip.scroll(to: origin)
         clip.enclosingScrollView?.reflectScrolledClipView(clip)
+    }
+
+    /// Use the same flipped-coordinate conversion for the progress field and
+    /// keyboard navigation. A page that fits is already fully read.
+    var readingProgress: CGFloat {
+        guard let (clip, view) = scrollGeometry else { return 0 }
+        return ReadingProgress.fraction(travelled: scrollOffset, span: view.bounds.height - clip.bounds.height)
+    }
+
+    func scrollToProgress(_ fraction: CGFloat) {
+        guard let (clip, view) = scrollGeometry,
+              let offset = ReadingProgress.offset(forFraction: fraction,
+                                                  span: view.bounds.height - clip.bounds.height) else { return }
+        scroll(toOffset: offset)
     }
 
     /// One viewport per press, less a little overlap so the line you stopped on

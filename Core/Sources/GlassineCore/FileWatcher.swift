@@ -15,18 +15,37 @@ import Foundation
 /// then, while the file is still missing, every `slowReopenDelay` until it
 /// comes back or the watcher stops.
 ///
-/// Every event is debounced and then gated on a `(inode, mtime, size)`
-/// signature, so a save that rewrites identical bytes, or one editor's flurry of
-/// writes, produces at most one callback.
+/// Every event is debounced and gated on the file's identity, mtime and size.
 /// `@unchecked Sendable` because it really is: every mutable field is touched
 /// only on `queue` (or before that queue starts), which is exactly what the
 /// note below the properties says.
 public final class FileWatcher: @unchecked Sendable {
 
-    private struct Signature: Equatable {
-        var inode: UInt64
-        var modified: TimeInterval
-        var size: Int64
+    /// The reader and watcher must agree on what counts as a new revision.
+    /// An atomic replacement can preserve both length and modification time.
+    public struct Signature: Equatable, Sendable {
+        private let device: dev_t
+        private let inode: ino_t
+        private let seconds: Int
+        private let nanoseconds: Int
+        private let size: off_t
+
+        public init?(url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+            size = info.st_size
+        }
+
+        /// Only for a known move. Across volumes a move copies the file, so
+        /// its device and inode change even when its contents do not.
+        public func matchesCrossVolumeMove(from old: Signature) -> Bool {
+            device != old.device && size == old.size &&
+                seconds == old.seconds && nanoseconds == old.nanoseconds
+        }
     }
 
     private static let debounce: TimeInterval = 0.25
@@ -54,11 +73,20 @@ public final class FileWatcher: @unchecked Sendable {
     /// there if the owner has since accepted that state or changed the URL.
     private var epoch = 0
 
-    public init(url: URL, onChange: @escaping @MainActor @Sendable () -> Void) {
+    public convenience init(url: URL, onChange: @escaping @MainActor @Sendable () -> Void) {
+        self.init(url: url, baseline: Signature(url: url), onChange: onChange)
+    }
+
+    /// Compare the revision seen at read time with the path after the
+    /// descriptors are armed. A write in between produces no vnode event.
+    public init(url: URL, baseline: Signature?, onChange: @escaping @MainActor @Sendable () -> Void) {
         self.url = url
         self.onChange = onChange
-        self.signature = Self.signature(of: url)
-        queue.async { [weak self] in self?.openSources() }
+        self.signature = baseline
+        queue.async { [weak self] in
+            self?.openSources()
+            self?.scheduleNotify()
+        }
     }
 
     /// Not `stop()`: the last reference can be dropped from inside one of the
@@ -88,20 +116,23 @@ public final class FileWatcher: @unchecked Sendable {
     /// Follow the owner's new URL, adopting its current state. Retire queued
     /// checks and deliveries from the old file before returning, just as for
     /// an accepted save. The watcher's queue never waits on the main actor.
-    public func retarget(to newURL: URL) {
+    @discardableResult
+    public func retarget(to newURL: URL) -> Signature? {
         queue.sync {
-            guard !self.stopped else { return }
+            guard !self.stopped else { return nil }
             self.pending?.cancel()
             self.pending = nil
             self.epoch &+= 1
             self.url = newURL
-            self.signature = Self.signature(of: newURL)
+            self.signature = Signature(url: newURL)
             self.fileSource?.cancel()
             self.fileSource = nil
             self.directorySource?.cancel()
             self.directorySource = nil
             self.reopenAttempts = 0
             self.openSources()
+            self.scheduleNotify()
+            return self.signature
         }
     }
 
@@ -110,15 +141,19 @@ public final class FileWatcher: @unchecked Sendable {
     /// itself (Glassine saving highlights into a PDF), so its own save is not
     /// reported back to it as somebody else's.
     ///
+    /// A Save As can finish before the watcher has moved to the destination.
+    /// Never return the old path's signature as the state of the new file.
     /// Synchronous, so that by the time it returns no earlier change can still
     /// arrive. Safe from the main actor: the watcher's queue never waits on main.
-    public func acceptCurrentState() {
+    @discardableResult
+    public func acceptCurrentState(at expectedURL: URL? = nil) -> Signature? {
         queue.sync {
-            guard !stopped else { return }
+            guard !stopped, expectedURL == nil || expectedURL == url else { return nil }
             pending?.cancel()
             pending = nil
-            signature = Self.signature(of: url)
+            signature = Signature(url: url)
             epoch &+= 1
+            return signature
         }
     }
 
@@ -239,7 +274,7 @@ public final class FileWatcher: @unchecked Sendable {
                 self.reopenAttempts = 0
                 self.openSources()
             }
-            guard let current = Self.signature(of: self.url), current != self.signature else {
+            guard let current = Signature(url: self.url), current != self.signature else {
                 return
             }
             self.signature = current
@@ -260,15 +295,5 @@ public final class FileWatcher: @unchecked Sendable {
 
     private func isLive(epoch seenIn: Int) -> Bool {
         queue.sync { !stopped && epoch == seenIn }
-    }
-
-    private static func signature(of url: URL) -> Signature? {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { return nil }
-        return Signature(
-            inode: UInt64(info.st_ino),
-            modified: TimeInterval(info.st_mtimespec.tv_sec)
-                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000,
-            size: Int64(info.st_size))
     }
 }

@@ -1,5 +1,5 @@
 import Foundation
-import GlassineCore
+import GlassineMarkdown
 import QuickLookUI
 import UniformTypeIdentifiers
 

@@ -267,8 +267,14 @@ enum MarkdownFootnotes {
         private(set) var order: [String] = []
         private var numbers: [String: Int] = [:]
         private var uses: [String: Int] = [:]
+        private let reservedSlugs: Set<String>
+        /// Only rendered notes and markers claim ids against headings.
+        private(set) var issuedIDs: Set<String> = []
 
-        init(slugs: [String: String]) { self.slugs = slugs }
+        init(slugs: [String: String]) {
+            self.slugs = slugs
+            reservedSlugs = Set(slugs.values)
+        }
 
         mutating func defaultVisit(_ markup: Markup) -> Markup? {
             // An image's children are its alt text, which HTMLFormatter puts in
@@ -350,10 +356,15 @@ enum MarkdownFootnotes {
                 order.append(label)
                 number = order.count
                 numbers[label] = number
+                issuedIDs.insert("fn-\(slug)")
             }
-            let use = (uses[label] ?? 0) + 1
+            // A repeated [^a] must leave fnref-a-2 available to [^a-2],
+            // including when that label's first reference is still ahead.
+            var use = (uses[label] ?? 0) + 1
+            while use > 1, reservedSlugs.contains("\(slug)-\(use)") { use += 1 }
             uses[label] = use
             let id = use == 1 ? "fnref-\(slug)" : "fnref-\(slug)-\(use)"
+            issuedIDs.insert(id)
             return "<sup class=\"fnref\" id=\"\(id)\"><a href=\"#fn-\(slug)\">\(number)</a></sup>"
         }
     }

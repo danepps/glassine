@@ -108,6 +108,32 @@ struct RenderQueueTests {
         #expect(printer.teardownCount == 1)
     }
 
+    @Test("Closing a tab cancels only its waiting display job and completes it once")
+    func cancelWaitingDisplay() throws {
+        let (queue, printer, _) = harness()
+        let typesetter: MarkdownTypesetter = queue
+        var completed: [String] = []
+        var dropped = 0
+        typesetter.render(html: "active", baseURL: nil, key: "a", layout: .continuous) {
+            if case .success = $0 { completed.append("active") }
+        }
+        typesetter.render(html: "waiting", baseURL: nil, key: "a", layout: .continuous) {
+            if case .failure(MarkdownRenderError.superseded) = $0 { dropped += 1 }
+        }
+        typesetter.render(html: "export", baseURL: nil, key: "a.export", layout: .pages) {
+            if case .success = $0 { completed.append("export") }
+        }
+        typesetter.cancelPending(key: "a")
+        typesetter.cancelPending(key: "a")
+        #expect(dropped == 1)
+        #expect(printer.html == ["active"])
+        printer.completions[0](.success(printer.data))
+        try #require(printer.html == ["active", "export"])
+        printer.completions[1](.success(printer.data))
+        #expect(completed == ["active", "export"])
+        #expect(printer.teardownCount == 0)
+    }
+
     @Test("Two real timeouts report one error and allow the next document to render")
     func boundedTimeoutRecovery() throws {
         let (queue, printer, clock) = harness()

@@ -16,7 +16,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "GlassineQuickLook",
-            dependencies: [.product(name: "GlassineCore", package: "Core")],
+            dependencies: [.product(name: "GlassineMarkdown", package: "Core")],
             path: "Sources/GlassineQuickLook",
             swiftSettings: [.unsafeFlags(["-application-extension"])],
             // Apple's app-extension entry point, also used by Xcode's template.

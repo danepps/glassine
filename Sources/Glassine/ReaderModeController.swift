@@ -46,7 +46,6 @@ final class ReaderModeController {
     private weak var document: GlassineDocument?
     private weak var pdfView: ReaderPDFView?
     private weak var analyzedDocument: PDFDocument?
-    private weak var analyzingDocument: PDFDocument?
     /// One entry per page of `analyzedDocument`, or nil until the first
     /// results arrive. Only pages in `knownPages` hold a detection; the others
     /// are nil, which installs the page's full original box.
@@ -59,6 +58,12 @@ final class ReaderModeController {
     private var updateScheduled = false
     private var originalLayout: Layout?
     private var widthToFit: CGFloat = 0
+    // Until the first nonblank detection, widthToFit falls back to the full
+    // page width. Only the detected width carries forward between batches.
+    private var widestDetected: CGFloat = 0
+    // PDFKit needs its annotation transforms refreshed on each box change.
+    // Remember which pages to notify instead of rescanning every annotation.
+    private var annotatedPages = IndexSet()
     private var fittingWidth = false
     private var adjustingScale = false
     private var lastViewportWidth: CGFloat = 0
@@ -146,14 +151,22 @@ final class ReaderModeController {
     }
 
     func annotationsDidChange(on pages: [PDFPage]) {
-        guard isEnabled, settings.automatic, let pdf = pdfView?.document else { return }
+        guard let pdf = pdfView?.document, analyzedDocument === pdf,
+              contentBounds != nil || analysis != nil else { return }
         let indices = Set(pages.compactMap { page -> Int? in
             guard page.document === pdf else { return nil }
             let index = pdf.index(for: page)
             return index == NSNotFound ? nil : index
         })
         guard !indices.isEmpty else { return }
-        if analysis != nil, analyzingDocument === pdf {
+        // Update cached ink even while the view is using original or custom
+        // margins. Re-enabling Automatic can reuse the cache without a scan.
+        guard isEnabled, settings.automatic else {
+            _ = includeAnnotations(on: indices, in: pdf)
+            return
+        }
+        if isApplied { annotatedPages.formUnion(IndexSet(indices)) }
+        if analysis != nil {
             // Keep the scan running. Pages it has already reported merge now;
             // the rest merge when their results arrive, before they install.
             let known = indices.filter { knownPages.contains($0) }
@@ -161,7 +174,6 @@ final class ReaderModeController {
             if !known.isEmpty, includeAnnotations(on: known, in: pdf), isApplied { apply() }
             return
         }
-        guard analyzedDocument === pdf, contentBounds != nil else { prepare(); return }
         if includeAnnotations(on: indices, in: pdf) { apply() }
     }
 
@@ -169,11 +181,10 @@ final class ReaderModeController {
     /// annotation bounds avoids rasterizing even one page, let alone every page.
     /// Removal deliberately retains the wider, safe crop until the next load.
     private func includeAnnotations(on indices: Set<Int>, in pdf: PDFDocument) -> Bool {
-        guard var cached = contentBounds, cached.count == pdf.pageCount else { return false }
+        guard !indices.isEmpty, contentBounds?.count == pdf.pageCount else { return false }
         var cropChanged = false
         for index in indices where knownPages.contains(index) {
-            guard cached.indices.contains(index), let page = pdf.page(at: index),
-                  let previous = cached[index] else { continue }
+            guard let page = pdf.page(at: index), let previous = contentBounds?[index] else { continue }
             let original = page.bounds(for: .cropBox)
             var expanded = previous
             for annotation in ReaderContentBounds.visibleAnnotationBounds(on: page) {
@@ -181,12 +192,11 @@ final class ReaderModeController {
                 if !visible.isNull && !visible.isEmpty { expanded = expanded.union(visible) }
             }
             if expanded != previous {
-                cached[index] = expanded
+                contentBounds?[index] = expanded
                 cropChanged = cropChanged || settings.bounds(in: original, content: expanded)
                     != settings.bounds(in: original, content: previous)
             }
         }
-        contentBounds = cached
         return cropChanged
     }
 
@@ -200,7 +210,6 @@ final class ReaderModeController {
         generation &+= 1
         analysis?.cancel()
         analysis = nil
-        analyzingDocument = nil
         pendingAnnotationPages.removeAll()
         preparing(false)
     }
@@ -220,31 +229,40 @@ final class ReaderModeController {
         // margins, resumes where it stopped: what is already known installs now.
         if analyzedDocument === pdf, contentBounds != nil { apply() }
         let order = analysisOrder(in: pdf)
-        let snapshots = order.compactMap { index -> PageSnapshot? in
-            guard let page = pdf.page(at: index) else { return nil }
-            return PageSnapshot(index: index, page: page.pageRef, crop: page.bounds(for: .cropBox),
-                                annotations: ReaderContentBounds.visibleAnnotationBounds(on: page))
-        }
-        guard snapshots.count == order.count else { return }
         preparing(true)
-        analyzingDocument = pdf
         analyzedDocument = pdf
-        let firstBatch = pdf.pageCount <= Self.progressivePageThreshold ? snapshots.count
+        let firstBatch = pdf.pageCount <= Self.progressivePageThreshold ? order.count
             : priorityCount(in: pdf, order: order)
         let currentGeneration = generation
-        let (stream, continuation) = AsyncStream<[Detection]>.makeStream()
-        let worker = Task.detached(priority: .userInitiated) {
-            await Self.detect(snapshots, firstBatch: firstBatch, into: continuation)
-            continuation.finish()
-        }
-        // Cancelling the consumer below ends the stream, which stops the worker.
-        continuation.onTermination = { _ in worker.cancel() }
-        analysis = Task { [weak self, weak pdf] in
-            for await batch in stream {
-                // Every batch re-checks the generation: a cancelled prepare or
-                // a replaced document must never install a stale result.
-                guard let self, let pdf, self.generation == currentGeneration else { return }
-                self.receive(batch, in: pdf)
+        analysis = Task(priority: .userInitiated) { [weak self, weak pdf] in
+            var delivered = 0
+            var pending: [Detection] = []
+            while delivered < order.count {
+                guard let self, let pdf, self.generation == currentGeneration,
+                      self.pdfView?.document === pdf, !Task.isCancelled else { return }
+                // Snapshot PDFKit pages on the main actor in bounded chunks.
+                // A long book starts detecting the visible pages immediately.
+                let target = delivered == 0 && firstBatch > 0 ? firstBatch
+                    : max(Self.minimumBatch, delivered / 4)
+                let start = delivered + pending.count
+                let end = min(order.count, start + Self.minimumBatch, delivered + target)
+                var snapshots: [PageSnapshot] = []
+                for index in order[start..<end] {
+                    guard let page = pdf.page(at: index) else { self.cancelAnalysis(); return }
+                    snapshots.append(PageSnapshot(index: index, page: page.pageRef,
+                        crop: page.bounds(for: .cropBox),
+                        annotations: ReaderContentBounds.visibleAnnotationBounds(on: page)))
+                }
+                let results = await Self.detect(snapshots)
+                guard self.generation == currentGeneration, self.pdfView?.document === pdf,
+                      !Task.isCancelled else { return }
+                guard self.isEnabled, self.settings.automatic else { self.cancelAnalysis(); return }
+                pending.append(contentsOf: results)
+                if end == order.count || pending.count == target {
+                    self.receive(pending, in: pdf)
+                    delivered = end
+                    pending.removeAll(keepingCapacity: true)
+                }
             }
         }
     }
@@ -284,16 +302,14 @@ final class ReaderModeController {
         return max(low - Self.neighbourPages, 0)...min(high + Self.neighbourPages, last)
     }
 
-    /// Detects pages in the given order, a bounded number at a time, and
-    /// reports them in batches: the first once the leading `firstBatch` pages
-    /// are all done, later ones as they accumulate.
-    nonisolated private static func detect(_ snapshots: [PageSnapshot], firstBatch: Int,
-                                           into continuation: AsyncStream<[Detection]>.Continuation) async {
-        await withTaskGroup(of: (Int, Detection)?.self) { group in
+    /// Only immutable page references reach the raster workers. Cancellation
+    /// propagates to them when a scan stops or its document is replaced.
+    nonisolated private static func detect(_ snapshots: [PageSnapshot]) async -> [Detection] {
+        await withTaskGroup(of: Detection?.self) { group in
             var next = 0
             func start() {
                 guard next < snapshots.count else { return }
-                let position = next, snapshot = snapshots[next]
+                let snapshot = snapshots[next]
                 next += 1
                 group.addTask {
                     // A cancelled page has no answer; reporting nil would
@@ -304,59 +320,48 @@ final class ReaderModeController {
                         return ReaderContentBounds.detect(pageRef: page, cropBox: snapshot.crop,
                                                            annotationBounds: snapshot.annotations)
                     }
-                    return (position, Detection(index: snapshot.index, bounds: bounds))
+                    return Detection(index: snapshot.index, bounds: bounds)
                 }
             }
             for _ in 0..<concurrency { start() }
-            var pending: [Detection] = []
-            var delivered = 0
-            var leadingRemaining = firstBatch
+            var results: [Detection] = []
             for await result in group {
-                guard !Task.isCancelled, let (position, detection) = result else {
+                guard !Task.isCancelled, let result else {
                     group.cancelAll()
-                    return
+                    return []
                 }
-                pending.append(detection)
-                if position < firstBatch { leadingRemaining -= 1 }
+                results.append(result)
                 start()
-                let finished = delivered + pending.count == snapshots.count
-                let ready = delivered == 0 ? leadingRemaining == 0
-                    : pending.count >= max(minimumBatch, delivered / 4)
-                if finished || ready {
-                    continuation.yield(pending)
-                    delivered += pending.count
-                    pending.removeAll()
-                }
             }
+            return results
         }
     }
 
     private func receive(_ batch: [Detection], in pdf: PDFDocument) {
-        guard pdfView?.document === pdf, analyzedDocument === pdf, analyzingDocument === pdf,
+        guard pdfView?.document === pdf, analyzedDocument === pdf, analysis != nil,
               isEnabled, settings.automatic else { return }
-        var bounds = contentBounds ?? Array(repeating: nil, count: pdf.pageCount)
-        guard bounds.count == pdf.pageCount else { return }
-        for detection in batch where bounds.indices.contains(detection.index) {
-            bounds[detection.index] = detection.bounds
+        let incremental = contentBounds != nil && isApplied && !updateScheduled
+        if contentBounds == nil { contentBounds = Array(repeating: nil, count: pdf.pageCount) }
+        guard contentBounds?.count == pdf.pageCount else { return }
+        for detection in batch {
+            contentBounds?[detection.index] = detection.bounds
             knownPages.insert(detection.index)
         }
-        contentBounds = bounds
         // These pages' snapshots predate annotations added during the scan.
         let arrived = pendingAnnotationPages.filter { knownPages.contains($0) }
         _ = includeAnnotations(on: arrived, in: pdf)
         pendingAnnotationPages.subtract(arrived)
         if knownPages.count == pdf.pageCount {
             analysis = nil
-            analyzingDocument = nil
             pendingAnnotationPages.removeAll()
             preparing(false)
         }
-        apply()
+        apply(newPages: incremental ? batch.map(\.index) : nil)
     }
 
     /// Re-entrant: an automatic scan calls this once per batch, and a slider
     /// change may call it between batches. Unknown pages keep their full box.
-    private func apply() {
+    private func apply(newPages: [Int]? = nil) {
         guard isEnabled, let pdfView, let pdf = pdfView.document else { return }
         if settings.automatic {
             // Nothing installs before the first batch, so the first
@@ -367,8 +372,11 @@ final class ReaderModeController {
             cancelAnalysis()
         }
         var pages: [(ReaderPage, CGRect)] = []
-        var widest: CGFloat = 0
-        for index in 0..<pdf.pageCount {
+        // An initial install, setting change or resume covers the whole PDF.
+        // Further detections only replace previously unknown full-page boxes.
+        var widest: CGFloat = newPages == nil ? 0 : widestDetected
+        if newPages == nil { annotatedPages.removeAll() }
+        for index in newPages ?? Array(0..<pdf.pageCount) {
             guard let page = pdf.page(at: index) as? ReaderPage else {
                 assertionFailure("Reader Mode requires ReaderPage instances")
                 cancelAnalysis()
@@ -381,7 +389,8 @@ final class ReaderModeController {
             let detected = contentBounds?[index]
             let bounds = settings.automatic ? settings.bounds(in: original, content: detected)
                 : settings.customBounds(in: original, rotation: page.rotation)
-            pages.append((page, bounds))
+            if newPages == nil, !page.annotations.isEmpty { annotatedPages.insert(index) }
+            if newPages == nil || page.readerContentBounds != bounds { pages.append((page, bounds)) }
             // Blank/uncertain pages retain their full box, but must not make
             // otherwise useful text smaller merely because a blank leaf exists.
             if !settings.automatic || detected != nil {
@@ -389,6 +398,8 @@ final class ReaderModeController {
                 widest = max(widest, rotated ? bounds.height : bounds.width)
             }
         }
+        widestDetected = widest
+        if newPages != nil, pages.isEmpty, widest == 0 || widest == widthToFit { return }
         if widest == 0 {
             widest = pages.map { abs($0.0.rotation % 180) == 90 ? $0.1.height : $0.1.width }.max() ?? 1
         }
@@ -418,8 +429,8 @@ final class ReaderModeController {
             pdfView.pageShadowsEnabled = false
             if shouldFit { self.fitWidth() }
             pdfView.layoutDocumentView()
-            for (page, _) in pages where !page.annotations.isEmpty {
-                pdfView.annotationsChanged(on: page)
+            for index in self.annotatedPages {
+                if let page = pdf.page(at: index) { pdfView.annotationsChanged(on: page) }
             }
         }
     }

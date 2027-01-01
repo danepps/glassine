@@ -51,7 +51,7 @@ extension MacAppTests {
             var selected: [Int] = []
             results.onSelect = { selected.append($0) }
             results.update(Array(hits.prefix(1)), current: 0)
-            results.update(hits, current: 0)
+            results.update(hits, current: 0, appending: true)
             try await Task.sleep(for: .milliseconds(50))
             #expect(results.table.numberOfRows == 3)
             results.select(2)

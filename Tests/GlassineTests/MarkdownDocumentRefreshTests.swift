@@ -11,13 +11,14 @@ import Testing
 final class ControlledMarkdownTypesetter: MarkdownTypesetter {
     struct Request {
         let html: String
+        let baseURL: URL?
         let completion: (Result<RenderedMarkdown, Error>) -> Void
     }
     var requests: [Request] = []
 
     func render(html: String, baseURL: URL?, key: String, layout: MarkdownLayout,
                 completion: @escaping (Result<RenderedMarkdown, Error>) -> Void) {
-        requests.append(Request(html: html, completion: completion))
+        requests.append(Request(html: html, baseURL: baseURL, completion: completion))
     }
 
     @discardableResult
@@ -108,6 +109,10 @@ extension MacAppTests {
                 #expect(document.pdf === replacement)
                 #expect(reader.pdfView.document === original, "swapped mid-press")
                 #expect(controller.isHoldingReplacement)
+                #expect(!document.canPrint)
+                var rejected = false
+                document.pdfDataForExport { if case .failure = $0 { rejected = true } }
+                #expect(rejected)
 
                 pressing = false
                 let deadline = Date().addingTimeInterval(5)
@@ -116,6 +121,7 @@ extension MacAppTests {
                 }
                 #expect(reader.pdfView.document === replacement)
                 #expect(!controller.isHoldingReplacement)
+                #expect(document.canPrint)
             }
         }
 
@@ -260,6 +266,86 @@ extension MacAppTests {
                 typesetter.fail(2)
                 #expect(document.pdf === original)
                 #expect(NSApplication.shared.windows.count == windows)
+            }
+        }
+
+        @Test("Moving unchanged Markdown retires the old base URL, including pending renders")
+        func movedMarkdownRendersWithNewBaseURL() async throws {
+            try await withDocument { doc, url, printer in
+                let original = try #require(doc.pdf)
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: folder) }
+                let moved = folder.appendingPathComponent(url.lastPathComponent)
+                try originalText.write(to: moved, atomically: true, encoding: .utf8)
+                Prefs.markdownFontSize = 13
+                try #require(printer.requests.count == 2)
+                doc.fileURL = moved
+                printer.succeed(1)
+                #expect(doc.pdf === original)
+                try await waitForRequests(3, in: printer)
+                #expect(printer.requests[2].baseURL == moved)
+                let installed = printer.succeed(2)
+                #expect(doc.pdf === installed)
+            }
+        }
+
+        @Test("An edit between the initial read and watcher setup reaches the reader")
+        func reviewOpeningGap() async throws {
+            try await withIsolatedDefaults {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("GlassineOpenGap-\(UUID()).md")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try originalText.write(to: url, atomically: true, encoding: .utf8)
+                let doc = try GlassineDocument(contentsOf: url, ofType: GlassineDocument.markdownType.identifier)
+                defer { doc.close() }
+                let printer = ControlledMarkdownTypesetter()
+                doc.markdownTypesetter = printer
+                try updatedText.write(to: url, atomically: true, encoding: .utf8)
+                doc.makeWindowControllers()
+                // No subsequent save. Complete every requested render in order.
+                let deadline = Date().addingTimeInterval(5)
+                var next = 0
+                while Date() < deadline {
+                    while next < printer.requests.count {
+                        let request = printer.requests[next]
+                        let rendered = printer.succeed(next)
+                        next += 1
+                        if request.html.contains("important updated text"), doc.pdf === rendered { return }
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                Issue.record("Only the original text reached the reader")
+            }
+        }
+
+        @Test("Continuous output uses the displayed text throughout a failed refresh")
+        func reviewContinuousOutput() async throws {
+            try await withDocument { doc, url, printer in
+                if !doc.isContinuousMarkdown {
+                    Prefs.markdownLayout = .continuous
+                    try await waitForRequests(2, in: printer)
+                    printer.succeed(1)
+                }
+                try #require(doc.isContinuousMarkdown)
+                let visible = try #require(doc.pdf)
+                let refresh = printer.requests.count
+                try save(updatedText, to: url, document: doc)
+                try await waitForRequests(refresh + 1, in: printer)
+                try #require(printer.requests[refresh].html.contains("important updated text"))
+                for stage in ["pending", "failed"] {
+                    if stage == "failed" { printer.fail(refresh) }
+                    try #require(doc.pdf === visible)
+                    for purpose in ["print", "export"] {
+                        let index = printer.requests.count
+                        doc.paginatedDocumentForOutput(purpose: purpose) { _ in }
+                        try await waitForRequests(index + 1, in: printer)
+                        let html = printer.requests[index].html
+                        #expect(html.contains("The original text"), "\(purpose), \(stage)")
+                        #expect(!html.contains("important updated text"), "\(purpose), \(stage)")
+                        printer.succeed(index)
+                    }
+                }
             }
         }
 

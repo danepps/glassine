@@ -417,8 +417,7 @@ final class MarkdownRenderer: MarkdownTypesetter {
         })
     }
 
-    /// Render `html` into a PDF. `key` identifies the document: queuing a second
-    /// job with the same key drops the first (its completion gets `.superseded`).
+    /// Render `html` into a PDF, superseding any waiting job with the same key.
     func render(html: String,
                 baseURL: URL?,
                 key: String,
@@ -426,6 +425,10 @@ final class MarkdownRenderer: MarkdownTypesetter {
                 completion: @escaping (Swift.Result<RenderedMarkdown, Error>) -> Void) {
         queue.render(html: html, baseURL: baseURL, key: key, layout: layout,
                      completion: completion)
+    }
+
+    func cancelPending(key: String) {
+        queue.cancelPending(key: key)
     }
 
     /// Tear the web view down once nothing has needed it for a while: the

@@ -193,6 +193,30 @@ extension MacAppTests {
             #expect(pdfView.validateMenuItem(item))
         }
 
+        @Test("Highlight selection reuses the list from the edit and never navigates the reader")
+        func selectAddedHighlight() throws {
+            let (doc, folder) = try fixture()
+            defer { doc.close(); try? FileManager.default.removeItem(at: folder) }
+            let sidebar = HighlightsViewController()
+            sidebar.document = doc
+            _ = sidebar.view
+            sidebar.onSelect = { _ in Issue.record("A programmatic selection navigated the reader") }
+            let selection = try #require(doc.pdf?.selectionForEntireDocument)
+            edit(doc) { doc.addHighlight(selection: selection, color: .blue) }
+            try #require(sidebar.highlights.count == 2)
+            let first = sidebar.highlights[0].annotation
+            doc.highlightPageCache.removeAll()
+            sidebar.selectAddedHighlight(first)
+            #expect(sidebar.selectedHighlight?.annotation === first)
+            #expect(doc.highlightPageCache.isEmpty, "Selecting the new row reread the PDF")
+            edit(doc) { sidebar.deleteHighlight(nil) }
+            #expect(sidebar.highlights.count == 1 && sidebar.table.selectedRow == 0)
+            doc.undoManager?.undo()
+            #expect(sidebar.highlights.count == 2)
+            doc.undoManager?.redo()
+            #expect(sidebar.highlights.count == 1)
+        }
+
         @Test("The window's hidden Highlights pane reads nothing until it is shown or a highlight changes")
         func deferredSidebarRefresh() throws {
             let (doc, folder) = try fixture()

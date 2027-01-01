@@ -61,6 +61,9 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     private lazy var readerMode = ReaderModeController(document: glassineDocument, pdfView: pdfView)
     private var readerModeSettingsController: ReaderModeSettingsController?
     private var isInstallingDocument = false
+    // An unlock or a new crop may supersede the first position restore. The
+    // next completed layout still owes a search for the replacement PDF.
+    private var needsFindAfterInstall = false
 
     private let pageLabel = NSTextField(labelWithString: "")
     private let pageField = NSTextField()
@@ -174,7 +177,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // Same document, new geometry: the matches are still valid, so
                 // they are re-applied rather than searched for again (which
                 // would also drop the reader's text selection).
-                self.finishInstall(rerunFind: false)
+                self.finishInstall()
             }
         }
         // A long document trims the reader's own pages first. At open that is
@@ -204,7 +207,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         reader.pdfView.onHighlightsAdded = { [weak self] annotations in
             guard let self else { return }
-            self.sidebarVC.highlights.refresh(select: annotations.first)
+            if let first = annotations.first { self.sidebarVC.highlights.selectAddedHighlight(first) }
             if let document = self.document as? GlassineDocument, let window = self.window {
                 AuthorPrompt.shared.highlightsAdded(annotations, in: document, window: window)
             }
@@ -565,48 +568,8 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Reading progress (continuous Markdown)
 
-    /// The scroll geometry behind the progress readout: the clip view that
-    /// frames the visible area, and the document view it slides over.
-    private var scrollGeometry: (clip: NSClipView, documentView: NSView)? {
-        guard let documentView = pdfView.documentView,
-              let clip = documentView.enclosingScrollView?.contentView
-        else { return nil }
-        return (clip, documentView)
-    }
-
-    /// How far through the scrollable range the top of the visible area sits:
-    /// 0 at the top of the document, 1 once its bottom edge is at the bottom of
-    /// the view. A page shorter than the view is entirely on screen, so it is
-    /// read: 100%.
-    private var readingProgress: CGFloat {
-        guard let (clip, documentView) = scrollGeometry else { return 0 }
-        let span = documentView.bounds.height - clip.bounds.height
-        // PDFKit's document view is flipped, but the geometry is cheap to state
-        // for both so a future PDFKit cannot invert the readout silently.
-        let travelled = documentView.isFlipped
-            ? clip.bounds.minY - documentView.bounds.minY
-            : documentView.bounds.maxY - clip.bounds.maxY
-        return ReadingProgress.fraction(travelled: travelled, span: span)
-    }
-
     private var currentProgressPercent: Int {
-        Int((readingProgress * 100).rounded())
-    }
-
-    /// Put the top of the visible area at `fraction` of the scrollable range.
-    private func scrollToProgress(_ fraction: CGFloat) {
-        guard let (clip, documentView) = scrollGeometry else { return }
-        let span = documentView.bounds.height - clip.bounds.height
-        guard let travelled = ReadingProgress.offset(forFraction: fraction, span: span) else {
-            return
-        }
-        var origin = clip.bounds.origin
-        origin.y = documentView.isFlipped
-            ? documentView.bounds.minY + travelled
-            : documentView.bounds.maxY - clip.bounds.height - travelled
-        clip.scroll(to: origin)
-        clip.enclosingScrollView?.reflectScrolledClipView(clip)
-        updatePageField()
+        Int((pdfView.readingProgress * 100).rounded())
     }
 
     /// A continuous document scrolls without ever changing page, so
@@ -727,7 +690,8 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         let text = pageField.stringValue.trimmingCharacters(in: .whitespaces)
         if showsProgress {
             guard let requested = Int(text) else { return }
-            scrollToProgress(CGFloat(min(max(requested, 0), 100)) / 100)
+            pdfView.scrollToProgress(CGFloat(min(max(requested, 0), 100)) / 100)
+            updatePageField()
             return
         }
         guard let target = pageCommitTarget(for: text, in: pdf) else { return }
@@ -1084,7 +1048,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
                         didUpdate matches: [PDFSelection],
                         current: Int,
                         inProgress: Bool) {
-        sidebarVC.searchResults.update(matches, current: current)
+        sidebarVC.searchResults.update(matches, current: current, appending: true)
         applyHighlights()
     }
 
@@ -1262,7 +1226,6 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     @objc private func highlightsChanged(_ notification: Notification) {
-        sidebarVC.highlights.refresh()
         let pages = notification.userInfo?["pages"] as? [PDFPage] ?? pdfView.visiblePages
         readerMode.annotationsDidChange(on: pages)
         for page in pages { pdfView.annotationsChanged(on: page) }
@@ -1436,34 +1399,30 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Document replacement (Markdown render / reload)
 
-    /// Where the reader is, by heading -- what the document records before it
-    /// throws the current pagination away and re-renders.
-    @MainActor
-    var readingAnchor: ReadingAnchor? { ReadingAnchor.capture(from: pdfView) }
-
     @objc private func documentDidReplacePDF(_ note: Notification) {
         guard glassineDocument.pdf != nil else { return }
         let initial = (note.userInfo?["initial"] as? Bool) ?? false
-        let anchor = note.userInfo?["anchor"] as? ReadingAnchor
-        // A later render while one is held: install the newest, with the
-        // newest anchor (the reader has stayed on the held document's page).
         if let held = heldReplacement {
-            heldReplacement = (held.initial || initial, anchor ?? held.anchor)
+            heldReplacement = held || initial
             return
         }
         if pdfView.document != nil, isPressInProgress() {
-            holdReplacement(initial: initial, anchor: anchor)
+            holdReplacement(initial: initial)
             return
         }
-        applyReplacement(initial: initial, anchor: anchor)
+        applyReplacement(initial: initial)
     }
 
-    private func applyReplacement(initial: Bool, anchor: ReadingAnchor?) {
+    private func applyReplacement(initial: Bool) {
         guard let replacement = glassineDocument.pdf else { return }
         if let stats = glassineDocument.markdownStats {
             window?.subtitle = "\(stats.words.formatted(.number)) words"
         }
+        // The reader may have scrolled while WebKit was working or the
+        // replacement was held. Read the outgoing outline at the actual swap.
         let outgoing = pdfView.document
+        let anchor = !initial && position.restoreFinished && glassineDocument.kind == .markdown
+            ? ReadingAnchor.capture(from: pdfView) : nil
         installDocument(replacement,
                         target: position.targetForInstall(initial: initial),
                         anchor: anchor)
@@ -1488,7 +1447,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// crashed in `-[NSTextSelectionManager _updateSelectionFromGesture:...]`
     /// (`objc_retain` on a freed object; 1.13.0, 2026-11-28, a Markdown file
     /// saved by another program while Dan was selecting in it).
-    private var heldReplacement: (initial: Bool, anchor: ReadingAnchor?)?
+    private var heldReplacement: Bool?  // initial flag while a replacement is held
     private var heldReplacementTimer: Timer?
     /// Documents swapped out while a press was still reported, kept until an
     /// install happens with no press in progress.
@@ -1522,8 +1481,8 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// independent of recognizer state. A seam for tests.
     lazy var isPhysicalPressActive: () -> Bool = { NSEvent.pressedMouseButtons != 0 }
 
-    private func holdReplacement(initial: Bool, anchor: ReadingAnchor?) {
-        heldReplacement = (initial, anchor)
+    private func holdReplacement(initial: Bool) {
+        heldReplacement = initial
         let deadline = Date().addingTimeInterval(replacementHoldLimit)
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -1567,10 +1526,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         heldReplacementTimer = nil
         guard let held = heldReplacement else { return }
         heldReplacement = nil
-        applyReplacement(initial: held.initial, anchor: held.anchor)
+        applyReplacement(initial: held)
     }
 
-    /// Whether a replacement is waiting for a press to end. For tests.
+    /// Output waits for the replacement to reach the view.
     var isHoldingReplacement: Bool { heldReplacement != nil }
 
     /// Swap in a freshly rendered PDF, keeping the reading position, the page
@@ -1591,6 +1550,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         // Every PDFSelection we hold points into the document about to go away.
         findController.reset(for: replacement)
+        needsFindAfterInstall = !findController.lastQuery.isEmpty
 
         isInstallingDocument = true
         pdfView.document = replacement
@@ -1603,15 +1563,11 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         let aimed = anchor?.position(in: replacement) ?? target
         position.aim(in: replacement, target: aimed) { [weak self] in
-            self?.finishInstall(rerunFind: true)
+            self?.finishInstall()
         }
     }
 
-    /// `rerunFind` is true when a *new* document has just been installed and
-    /// every held `PDFSelection` points into the old one; false when only the
-    /// page geometry changed (Reader Mode, a live resize) and the matches are
-    /// still good.
-    private func finishInstall(rerunFind: Bool) {
+    private func finishInstall() {
         position.finishInstall()
         // The document view only exists once PDFView has laid the new document
         // out, which the install's jump has just forced.
@@ -1623,7 +1579,9 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let window, window.firstResponder === window || window.firstResponder == nil {
             window.makeFirstResponder(pdfView)
         }
-        guard rerunFind else {
+        let rerunFind = needsFindAfterInstall
+        needsFindAfterInstall = false
+        guard rerunFind, !findController.findInProgress, findController.matches.isEmpty else {
             if !findController.matches.isEmpty { applyHighlights() }
             return
         }

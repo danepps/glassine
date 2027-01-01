@@ -33,7 +33,8 @@ extension MacAppTests {
             return data as Data
         }
 
-        private func withDocument(_ body: (GlassineDocument, URL) async throws -> Void) async throws {
+        private func withDocument(modified: Date? = nil,
+                                  _ body: (GlassineDocument, URL) async throws -> Void) async throws {
             _ = NSApplication.shared
             Prefs.flushRecentDocumentWrites()
             let name = "com.epps.Glassine.pdf-reload-tests.\(UUID())"
@@ -51,6 +52,9 @@ extension MacAppTests {
             }
             let url = folder.appendingPathComponent("Build.pdf")
             try Self.pdfData(pages: 2).write(to: url)
+            if let modified {
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            }
             let document = try GlassineDocument(contentsOf: url, ofType: UTType.pdf.identifier)
             document.undoManager?.groupsByEvent = false
             document.makeWindowControllers()
@@ -157,8 +161,10 @@ extension MacAppTests {
                 try handle.write(contentsOf: rebuilt.prefix(16))
                 // The debounced save fires now, before the watcher has heard.
                 var saved = false
-                document.flushHighlights { _ in saved = true }
+                var saveError: Error?
+                document.flushHighlights { error in saveError = error; saved = true }
                 try await waitUntil { saved }
+                #expect((saveError as? GlassineDocument.PDFSaveConflict) == .unavailable)
                 #expect(try Data(contentsOf: url) == rebuilt.prefix(16),
                         "the save must not replace a file another program is writing")
                 #expect(document.pdf === pdf, "a half-written file cannot be loaded")
@@ -220,12 +226,63 @@ extension MacAppTests {
                 var saved = false
                 document.flushHighlights { error in saveError = error; saved = true }
                 try await waitUntil { saved }
-                #expect(saveError == nil)
+                #expect((saveError as? GlassineDocument.PDFSaveConflict) == .replaced)
                 #expect(try Data(contentsOf: url) == rebuilt)
                 #expect(document.pdf !== pdf)
                 #expect(document.pdf?.pageCount == 3)
                 #expect(!document.isDocumentEdited)
                 #expect(offered == added)
+            }
+        }
+
+        @Test("A delayed event for an already reloaded PDF preserves edits on that revision")
+        func reviewDuplicateReload() async throws {
+            try await withDocument { document, url in
+                var offers = 0
+                document.lostHighlightsHandler = { _, _ in offers += 1 }
+                let a = try #require(document.pdf)
+                let initialCount = try highlight(document)
+                try #require(initialCount > 0)
+                try Self.pdfData(pages: 3).write(to: url)
+                // Trigger the preflight before the watcher delivers this same write.
+                var finished = false
+                document.flushHighlights { _ in finished = true }
+                try await waitUntil { finished }
+                let b = try #require(document.pdf)
+                try #require(b !== a && b.pageCount == 3)
+                try #require(offers == 1)
+                let added = try highlight(document)
+                try #require(added > 0)
+                // Exercise the same signature gate even if a vnode event was coalesced.
+                document.presentedItemDidChange()
+                // Past the 250 ms watcher interval, before the 1.5 s autosave.
+                try await Task.sleep(for: .milliseconds(700))
+                #expect(document.pdf === b)
+                #expect(document.savedHighlights.count == added)
+                #expect(document.undoManager?.canUndo == true)
+                #expect(offers == 1)
+                // The duplicate guard must not swallow a genuinely newer C.
+                try Self.pdfData(pages: 4).write(to: url, options: .atomic)
+                try await waitUntil { document.pdf?.pageCount == 4 }
+                #expect(offers == 2)
+            }
+        }
+
+        @Test("A same-size replacement with a preserved timestamp wins before the watcher fires")
+        func replacementBeforeSave() async throws {
+            let modified = Date(timeIntervalSince1970: 1_700_000_000)
+            try await withDocument(modified: modified) { document, url in
+                let original = try Data(contentsOf: url)
+                let added = try highlight(document)
+                try #require(added > 0)
+                var lost: Int?
+                document.lostHighlightsHandler = { _, count in lost = count }
+                try original.write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+                let error = await AuthorFixture.flush(document)
+                #expect((error as? GlassineDocument.PDFSaveConflict) == .replaced)
+                #expect(lost == added)
+                #expect(try Data(contentsOf: url) == original)
             }
         }
 

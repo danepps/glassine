@@ -288,6 +288,7 @@ public enum MarkdownHTML {
         var stats = statistics(of: counted)
         stats.words += noteWords
 
+        anchorer.issued = referencer.issuedIDs
         if let rewritten = anchorer.visit(document) as? Document {
             document = rewritten
         }
@@ -463,10 +464,10 @@ public enum MarkdownHTML {
         /// How many headings have already claimed each slug, so a repeated
         /// title becomes `slug-1`, `slug-2`, … the way GitHub numbers them.
         private var taken: [String: Int] = [:]
-        /// Every id handed out so far. The count alone is not enough: "Notes",
+        /// Every id handed out so far, including footnote targets. "Notes",
         /// "Notes", "Notes 1" would give the last two the same `notes-1`, and a
         /// link to the third heading would land on the second.
-        private var issued: Set<String> = []
+        var issued: Set<String> = []
 
         mutating func defaultVisit(_ markup: Markup) -> Markup? { rebuildingVisit(markup) }
 

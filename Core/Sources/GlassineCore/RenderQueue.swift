@@ -3,7 +3,7 @@ import PDFKit
 
 /// Errors the Markdown render pipeline can report.
 public enum MarkdownRenderError: LocalizedError {
-    /// A newer render of the same document replaced this one before it started.
+    /// The requested render became obsolete before it started.
     case superseded
     case timedOut
     case printFailed
@@ -107,13 +107,16 @@ public final class RenderQueue: MarkdownTypesetter {
         releaseRequested = false
         cancelIdleTeardown()
 
-        if let index = queue.firstIndex(where: { $0.key == key }) {
-            let dropped = queue.remove(at: index)
-            dropped.completion(.failure(MarkdownRenderError.superseded))
-        }
+        cancelPending(key: key)
         queue.append(Job(key: key, html: html, baseURL: baseURL,
                          layout: layout, completion: completion))
         pump()
+    }
+
+    public func cancelPending(key: String) {
+        guard let index = queue.firstIndex(where: { $0.key == key }) else { return }
+        let dropped = queue.remove(at: index)
+        dropped.completion(.failure(MarkdownRenderError.superseded))
     }
 
     /// The platform calls this while the system, displays, or login session
